@@ -1,0 +1,569 @@
+namespace bbb
+
+/// Lowercases an ASCII byte.
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn is_ascii_vowel(b: u8) -> bool {
+    b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8
+}
+
+priv fn str_prefix(s: str, len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn str_prefix_plus_byte(s: str, len: u64, tail: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(len + 1)
+    for i in 0..len {
+        out.push_byte(s.byte(i))
+    }
+    out.push_byte(tail)
+    out.to_str() ?? ""
+}
+
+priv fn ends_with_bytes2(s: str, b0: u8, b1: u8) -> bool {
+    let n = s.len()
+    n >= 2 && s.byte(n - 2) == b0 && s.byte(n - 1) == b1
+}
+
+priv fn ends_with_bytes3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
+    let n = s.len()
+    n >= 3 && s.byte(n - 3) == b0 && s.byte(n - 2) == b1 && s.byte(n - 1) == b2
+}
+
+priv fn ends_with_bytes4(s: str, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    let n = s.len()
+    n >= 4 && s.byte(n - 4) == b0 && s.byte(n - 3) == b1 && s.byte(n - 2) == b2 && s.byte(n - 1) == b3
+}
+
+/// Returns true if `tok` (already lowercase) is a standard English stopword.
+pub fn is_stopword(tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 {
+        return true
+    }
+    if n == 1 {
+        let b = tok.byte(0)
+        // Keep single digits (e.g. "2", "5"), filter single letters ("a", "i", "s", "t", etc.)
+        return is_ascii_alpha(b)
+    }
+    if n == 2 {
+        return tok == "an" || tok == "as" || tok == "at" || tok == "be" || tok == "by"
+            || tok == "do" || tok == "he" || tok == "if" || tok == "in" || tok == "is"
+            || tok == "it" || tok == "me" || tok == "my" || tok == "no" || tok == "of"
+            || tok == "on" || tok == "or" || tok == "so" || tok == "to" || tok == "up"
+            || tok == "us" || tok == "we" || tok == "am" || tok == "ll" || tok == "re"
+            || tok == "ve"
+    }
+    if n == 3 {
+        return tok == "the" || tok == "and" || tok == "for" || tok == "are" || tok == "but"
+            || tok == "not" || tok == "you" || tok == "all" || tok == "any" || tok == "can"
+            || tok == "had" || tok == "her" || tok == "was" || tok == "our" || tok == "out"
+            || tok == "has" || tok == "his" || tok == "how" || tok == "its" || tok == "may"
+            || tok == "now" || tok == "own" || tok == "she" || tok == "too" || tok == "who"
+            || tok == "why" || tok == "did" || tok == "yes" || tok == "him" || tok == "nor"
+            || tok == "off" || tok == "yet" || tok == "don" || tok == "won" || tok == "isn"
+            || tok == "ain"
+    }
+    if n == 4 {
+        return tok == "that" || tok == "this" || tok == "with" || tok == "from" || tok == "they"
+            || tok == "them" || tok == "then" || tok == "than" || tok == "have" || tok == "been"
+            || tok == "were" || tok == "will" || tok == "what" || tok == "when" || tok == "whom"
+            || tok == "your" || tok == "some" || tok == "such" || tok == "only" || tok == "very"
+            || tok == "just" || tok == "also" || tok == "into" || tok == "over" || tok == "does"
+            || tok == "done" || tok == "here" || tok == "both" || tok == "each" || tok == "more"
+            || tok == "most" || tok == "same" || tok == "once" || tok == "down" || tok == "must"
+            || tok == "didn" || tok == "aren" || tok == "wasn" || tok == "hasn" || tok == "hadn"
+    }
+    if n == 5 {
+        return tok == "there" || tok == "their" || tok == "these" || tok == "those" || tok == "which"
+            || tok == "where" || tok == "whose" || tok == "while" || tok == "about" || tok == "after"
+            || tok == "above" || tok == "below" || tok == "again" || tok == "being" || tok == "could"
+            || tok == "would" || tok == "shall" || tok == "other" || tok == "under" || tok == "until"
+            || tok == "since" || tok == "every" || tok == "doing" || tok == "yours" || tok == "haven"
+            || tok == "weren" || tok == "might"
+    }
+    if n == 6 {
+        return tok == "should" || tok == "before" || tok == "during" || tok == "having" || tok == "either"
+            || tok == "though" || tok == "unless" || tok == "myself" || tok == "itself" || tok == "theirs"
+            || tok == "doesn" || tok == "couldn" || tok == "wouldn"
+    }
+    tok == "between" || tok == "through" || tok == "against" || tok == "because" || tok == "further"
+        || tok == "neither" || tok == "whether" || tok == "himself" || tok == "herself"
+        || tok == "yourself" || tok == "ourselves" || tok == "yourselves" || tok == "themselves"
+        || tok == "although" || tok == "shouldn"
+}
+
+/// Light, conservative English suffix stemmer (plurals and common verb inflections).
+pub fn stem_token(tok: str) -> str {
+    let n = tok.len()
+    if n <= 3 {
+        return tok.clone()
+    }
+    // Only stem pure ASCII alphabetic words so IDs/numbers/codes stay intact
+    for i in 0..n {
+        if !is_ascii_alpha(tok.byte(i)) {
+            return tok.clone()
+        }
+    }
+
+    // -ies -> -y (e.g. hobbies -> hobby, stories -> story)
+    if n > 4 && ends_with_bytes3(tok, 105u8, 101u8, 115u8) {
+        return str_prefix_plus_byte(tok, n - 3, 121u8)
+    }
+    // -ied -> -y (e.g. studied -> study, married -> marry)
+    if n > 4 && ends_with_bytes3(tok, 105u8, 101u8, 100u8) {
+        return str_prefix_plus_byte(tok, n - 3, 121u8)
+    }
+    // -sses -> -ss (e.g. classes -> class)
+    if n > 4 && ends_with_bytes4(tok, 115u8, 115u8, 101u8, 115u8) {
+        return str_prefix(tok, n - 2)
+    }
+    // -ches / -shes -> drop -es (e.g. watches -> watch, dishes -> dish)
+    if n > 4
+        && (ends_with_bytes4(tok, 99u8, 104u8, 101u8, 115u8)
+            || ends_with_bytes4(tok, 115u8, 104u8, 101u8, 115u8))
+    {
+        return str_prefix(tok, n - 2)
+    }
+    // -xes / -zes -> drop -es (e.g. boxes -> box)
+    if n > 4
+        && (ends_with_bytes3(tok, 120u8, 101u8, 115u8)
+            || ends_with_bytes3(tok, 122u8, 101u8, 115u8))
+    {
+        return str_prefix(tok, n - 2)
+    }
+    // -ing -> drop -ing, deduplicating doubled trailing consonant (e.g. running -> run, painting -> paint)
+    if n > 5 && ends_with_bytes3(tok, 105u8, 110u8, 103u8) {
+        let base_len = n - 3
+        let last = tok.byte(base_len - 1)
+        let prev = tok.byte(base_len - 2)
+        if base_len >= 3 && last == prev && !is_ascii_vowel(last) && last != 108u8 && last != 115u8 {
+            return str_prefix(tok, base_len - 1)
+        }
+        return str_prefix(tok, base_len)
+    }
+    // -ed -> drop -ed, deduplicating doubled trailing consonant (e.g. planned -> plan, painted -> paint)
+    if n > 4 && ends_with_bytes2(tok, 101u8, 100u8) {
+        let base_len = n - 2
+        let last = tok.byte(base_len - 1)
+        let prev = tok.byte(base_len - 2)
+        if base_len >= 3 && last == prev && !is_ascii_vowel(last) && last != 108u8 && last != 115u8 {
+            return str_prefix(tok, base_len - 1)
+        }
+        return str_prefix(tok, base_len)
+    }
+    // -s (not -ss, -us, -is) -> drop -s (e.g. races -> race, books -> book)
+    if n > 3 && tok.byte(n - 1) == 115u8 {
+        let prev = tok.byte(n - 2)
+        if prev != 115u8 && prev != 117u8 && prev != 105u8 {
+            return str_prefix(tok, n - 1)
+        }
+    }
+    tok.clone()
+}
+
+/// Tokenizes text into raw lowercase alphanumeric terms.
+pub fn tokenize(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 95u8 {
+            cur.push_byte(ascii_lower(b))
+        } else if !cur.is_empty() {
+            let s = cur.to_str() ?? ""
+            if !s.is_empty() {
+                tokens.push(move s)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let s = cur.to_str() ?? ""
+        if !s.is_empty() {
+            tokens.push(move s)
+        }
+    }
+    tokens
+}
+
+/// Tokenizes text with English stopword removal and light stemming for BM25.
+pub fn tokenize_filtered(text: str) -> Vec<str> {
+    let raw = tokenize(text)
+    let out: Vec<str> = Vec.with_capacity<str>(raw.len())
+    for i in 0..raw.len() {
+        let t = raw[i].clone()
+        if !is_stopword(t) {
+            out.push(stem_token(t))
+        }
+    }
+    out
+}
+
+/// Concatenates searchable text fields of a memory record.
+pub fn record_search_text(rec: MemoryRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    if !rec.subject.is_empty() {
+        out.push_str(rec.subject)
+        out.push_byte(32u8)
+    }
+    if !rec.predicate.is_empty() {
+        out.push_str(rec.predicate)
+        out.push_byte(32u8)
+    }
+    if !rec.object.is_empty() {
+        out.push_str(rec.object)
+        out.push_byte(32u8)
+    }
+    if !rec.content.is_empty() {
+        out.push_str(rec.content)
+    }
+    for i in 0..rec.tags.len() {
+        out.push_byte(32u8)
+        out.push_str(rec.tags[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Computes BM25 scores (Okapi BM25, k1=1.2, b=0.75) for `query_text` across `docs`.
+/// Removes English stopwords and applies light stemming, falling back to raw terms
+/// if all query terms are stopwords.
+pub fn bm25_scores(query_text: str, docs: Vec<str>) -> Vec<f64> {
+    let n: u64 = docs.len()
+    let scores: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _i in 0..n {
+        scores.push(0.0)
+    }
+    let filtered_q = tokenize_filtered(query_text)
+    let use_filtered = !filtered_q.is_empty()
+    let q_terms = if use_filtered { filtered_q } else { tokenize(query_text) }
+    if n == 0 || q_terms.is_empty() {
+        return scores
+    }
+
+    // Deduplicate query terms into a set for fast doc-frequency filtering
+    let uniq_q: Vec<str> = []
+    let q_seen: Set<str> = Set.new<str>()
+    for i in 0..q_terms.len() {
+        let qt = q_terms[i].clone()
+        if q_seen.insert(qt.clone()) {
+            uniq_q.push(move qt)
+        }
+    }
+
+    // Tokenize all docs and compute document frequencies (tracking only query terms in df/tf for speed)
+    let doc_lens: Vec<u64> = Vec.with_capacity<u64>(n)
+    let doc_tfs: Vec<Map<str, u64>> = Vec.with_capacity<Map<str, u64>>(n)
+    let df: Map<str, u64> = Map.new<str, u64>()
+    let total_len: u64 = 0
+
+    for i in 0..n {
+        let toks = if use_filtered { tokenize_filtered(docs[i]) } else { tokenize(docs[i]) }
+        let dlen = toks.len()
+        total_len += dlen
+        doc_lens.push(dlen)
+
+        let tf_map: Map<str, u64> = Map.new<str, u64>()
+        for j in 0..dlen {
+            let t = toks[j].clone()
+            if q_seen.contains(t) {
+                let prev = tf_map.lookup(t) ?? 0
+                if prev == 0 {
+                    let prev_df = df.lookup(t) ?? 0
+                    df.insert(t.clone(), prev_df + 1)
+                }
+                tf_map.insert(move t, prev + 1)
+            }
+        }
+        doc_tfs.push(move tf_map)
+    }
+
+    let avgdl: f64 = if total_len == 0 { 1.0 } else { total_len.to_f64() / n.to_f64() }
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+    let n_f: f64 = n.to_f64()
+
+    for i in 0..n {
+        let tf_map = doc_tfs[i].clone()
+        if tf_map.is_empty() {
+            continue
+        }
+        let dl: f64 = doc_lens[i].to_f64()
+        let s: f64 = 0.0
+        for qi in 0..uniq_q.len() {
+            let qt = uniq_q[qi].clone()
+            let tf_u = tf_map.lookup(qt) ?? 0
+            if tf_u > 0 {
+                let df_u = df.lookup(qt) ?? 0
+                let df_f = df_u.to_f64()
+                // Standard BM25+ / Lucene IDF variant so IDF is always positive even for small N
+                let idf = std.f64.ln(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5))
+                let tf_f = tf_u.to_f64()
+                let denom = tf_f + k1 * (1.0 - b + b * dl / avgdl)
+                s += idf * (tf_f * (k1 + 1.0)) / denom
+            }
+        }
+        scores[i] = s
+    }
+    scores
+}
+
+/// Computes cosine similarity between two vectors (returns 0.0 if empty or mismatched length).
+pub fn cosine_similarity(a: [f64], b: [f64]) -> f64 {
+    if a.len == 0 || a.len != b.len {
+        return 0.0
+    }
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..a.len {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom <= 0.0 { 0.0 } else { dot / denom }
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if a > b {
+        Ordering.Less
+    } else if a < b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Hybrid ranker combining BM25 score magnitude, `pkg/graph` expansion, optional cosine similarity,
+/// typo-fallback `pkg/fuzzy`, and a small bounded decay tie-breaker (+/-2%).
+pub layer Ranker.Hybrid: Ranker {
+    fn rank(
+        query: RecallQuery,
+        candidates: Vec<MemoryRecord>,
+        graph_scores: Map<str, f64>,
+        decay_scores: Map<str, f64>,
+    ) -> Vec<RecallHit> {
+        let n = candidates.len()
+        if n == 0 {
+            return []
+        }
+
+        // Build searchable texts
+        let docs: Vec<str> = Vec.with_capacity<str>(n)
+        for i in 0..n {
+            docs.push(record_search_text(candidates[i]))
+        }
+
+        // 1. BM25 (with stopword removal + light stemming)
+        let bm25 = bm25_scores(query.query, docs)
+        let max_bm25: f64 = 0.0
+        for i in 0..n {
+            if bm25[i] > max_bm25 {
+                max_bm25 = bm25[i]
+            }
+        }
+
+        // 2. Fuzzy matching via pkg/fuzzy: only as typo/substring fallback when BM25 has no matches
+        // so subsequence matching cannot promote irrelevant turns over lexical matches.
+        let fuzzy_s: Vec<f64> = Vec.with_capacity<f64>(n)
+        let max_fuzzy: f64 = 0.0
+        if max_bm25 == 0.0 && !query.query.is_empty() {
+            let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+            for i in 0..n {
+                match matcher.score_only(query.query, docs[i]) {
+                    .Some(sc) => {
+                        let f = if sc > 0 { sc.to_f64() } else { 1.0 }
+                        if f > max_fuzzy {
+                            max_fuzzy = f
+                        }
+                        fuzzy_s.push(f)
+                    }
+                    .None => fuzzy_s.push(0.0),
+                }
+            }
+        } else {
+            for _i in 0..n {
+                fuzzy_s.push(0.0)
+            }
+        }
+
+        // 3. Graph expansion scores
+        let graph_s: Vec<f64> = Vec.with_capacity<f64>(n)
+        let max_graph: f64 = 0.0
+        for i in 0..n {
+            let g = graph_scores.lookup(candidates[i].id) ?? 0.0
+            if g > max_graph {
+                max_graph = g
+            }
+            graph_s.push(g)
+        }
+
+        // 4. Optional cosine similarity over caller-supplied vectors
+        let cos_s: Vec<f64> = Vec.with_capacity<f64>(n)
+        let max_cos: f64 = 0.0
+        let has_qvec = !query.query_vector.is_empty()
+        for i in 0..n {
+            if has_qvec && !candidates[i].embedding.is_empty() {
+                let c = cosine_similarity(query.query_vector, candidates[i].embedding)
+                let pos_c = if c > 0.0 { c } else { 0.0 }
+                if pos_c > max_cos {
+                    max_cos = pos_c
+                }
+                cos_s.push(pos_c)
+            } else {
+                cos_s.push(0.0)
+            }
+        }
+
+        // Score-magnitude-preserving fusion: relevance dominates; decay only applies a small
+        // bounded multiplier in [0.98, 1.02] (+/-2%) to break ties without overriding relevance.
+        let has_query = !query.query.is_empty() || has_qvec
+        let base_fused: Vec<f64> = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let bm25_norm: f64 = if max_bm25 > 0.0 { bm25[i] / max_bm25 } else { 0.0 }
+            let fuzzy_norm: f64 = if max_fuzzy > 0.0 { fuzzy_s[i] / max_fuzzy } else { 0.0 }
+            let graph_norm: f64 = if max_graph > 0.0 { graph_s[i] / max_graph } else { 0.0 }
+            let cos_norm: f64 = if max_cos > 0.0 { cos_s[i] / max_cos } else { 0.0 }
+            base_fused.push(bm25_norm + 0.35 * graph_norm + cos_norm + 0.15 * fuzzy_norm)
+        }
+
+        // Optional 1-hop chronological neighbor expansion within the same (scope, source) session.
+        let fused_scores: Vec<f64> = base_fused.clone()
+        if query.expand_neighbors && has_query && n > 1 {
+            let groups: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+            let gkeys: Vec<str> = []
+            for i in 0..n {
+                let rec = candidates[i]
+                let gk = "${rec.scope.agent}\x00${rec.scope.user}\x00${rec.scope.project}\x00${rec.scope.session}\x00${rec.source}"
+                if groups.lookup(gk) is .Some(idxs) {
+                    idxs.push(i)
+                    groups.insert(move gk, move idxs)
+                } else {
+                    let idxs: Vec<u64> = [i]
+                    gkeys.push(gk.clone())
+                    groups.insert(move gk, move idxs)
+                }
+            }
+            let nbr_alpha: f64 = 0.25
+            for gi in 0..gkeys.len() {
+                if groups.lookup(gkeys[gi]) is .Some(idxs) {
+                    if idxs.len() <= 1 {
+                        continue
+                    }
+                    idxs.sort_by(|a: u64, b: u64| -> Ordering {
+                        let ra = candidates[a]
+                        let rb = candidates[b]
+                        if ra.valid_from < rb.valid_from {
+                            Ordering.Less
+                        } else if ra.valid_from > rb.valid_from {
+                            Ordering.Greater
+                        } else if ra.observed_at < rb.observed_at {
+                            Ordering.Less
+                        } else if ra.observed_at > rb.observed_at {
+                            Ordering.Greater
+                        } else {
+                            ra.id.cmp(rb.id)
+                        }
+                    })
+                    let m = idxs.len()
+                    for k in 0..m {
+                        let cur_idx = idxs[k]
+                        let nbr_best: f64 = 0.0
+                        if k > 0 {
+                            let ls = base_fused[idxs[k - 1]]
+                            if ls > nbr_best {
+                                nbr_best = ls
+                            }
+                        }
+                        if k + 1 < m {
+                            let rs = base_fused[idxs[k + 1]]
+                            if rs > nbr_best {
+                                nbr_best = rs
+                            }
+                        }
+                        if nbr_best > 0.0 {
+                            fused_scores[cur_idx] = base_fused[cur_idx] + nbr_alpha * nbr_best
+                        }
+                    }
+                }
+            }
+        }
+
+        let hits: Vec<RecallHit> = Vec.with_capacity<RecallHit>(n)
+        for i in 0..n {
+            let fused = fused_scores[i]
+            let decay = decay_scores.lookup(candidates[i].id) ?? 1.0
+            let decay_norm = if decay > 0.0 { decay / (1.0 + decay) } else { 0.0 }
+            let decay_mult = 0.98 + 0.04 * decay_norm
+
+            let final_score: f64 = if has_query {
+                if fused > 0.0 {
+                    fused * decay_mult
+                } else {
+                    0.0
+                }
+            } else {
+                // Empty query: rank purely by decay score
+                decay
+            }
+
+            if !has_query || final_score > 0.0 {
+                let rec = candidates[i].clone()
+                let est = estimate_tokens(rec.content)
+                let prov = Provenance {
+                    id: rec.id.clone(),
+                    tier: tier_to_str(rec.tier),
+                    source: rec.source.clone(),
+                    observed_at: rec.observed_at,
+                    valid_from: rec.valid_from,
+                    valid_to: rec.valid_to,
+                    superseded_by: rec.superseded_by.clone(),
+                    confidence: rec.confidence,
+                    access_count: rec.access_count,
+                    estimated_tokens: est,
+                    scores: ScoreBreakdown {
+                        rrf: fused,
+                        bm25: bm25[i],
+                        fuzzy: fuzzy_s[i],
+                        graph: graph_s[i],
+                        cosine: cos_s[i],
+                        decay,
+                        final_score,
+                    },
+                }
+                hits.push(RecallHit {
+                    record: move rec,
+                    score: final_score,
+                    provenance: move prov,
+                })
+            }
+        }
+
+        // Deterministic sort: final_score desc, then observed_at desc, then id asc
+        hits.sort_by(|a: RecallHit, b: RecallHit| -> Ordering {
+            let c = cmp_f64_desc(a.score, b.score)
+            if c != Ordering.Equal {
+                return c
+            }
+            if a.record.observed_at > b.record.observed_at {
+                Ordering.Less
+            } else if a.record.observed_at < b.record.observed_at {
+                Ordering.Greater
+            } else {
+                a.record.id.cmp(b.record.id)
+            }
+        })
+        hits
+    }
+}

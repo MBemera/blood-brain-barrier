@@ -1,0 +1,439 @@
+namespace bbb
+
+/// Resolves the data directory from `--data DIR`, env `BBB_DATA`, or `~/.blood-brain-barrier`.
+pub fn resolve_data_dir(flag_dir: Option<str>) -> str needs { std.sys.Env } {
+    if flag_dir is .Some(d) {
+        if !d.is_empty() {
+            return d.clone()
+        }
+    }
+    if std.sys.Env.var("BBB_DATA") is .Some(env_d) {
+        if !env_d.is_empty() {
+            return env_d
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".blood-brain-barrier")
+}
+
+priv fn usage_text() -> str {
+    """
+    blood-brain-barrier (bbb) ${BBB_VERSION}
+    Usage:
+      bbb [--data DIR] <command> [args...]
+
+    Commands:
+      mcp                         Run MCP server over stdio (newline-delimited JSON-RPC)
+      serve --http HOST:PORT      Run Streamable HTTP MCP (/mcp) + REST (/v1/*) server
+      serve --unix /path.sock     Run newline-delimited JSON-RPC 2.0 over Unix socket
+      observe <text> [flags]      Record an episodic/working observation
+      remember <text> [flags]     Store a semantic/procedural memory
+      recall <query> [flags]      Hybrid recall (BM25 + fuzzy + graph + cosine + decay)
+      supersede <id> <text>       Supersede an existing memory without deleting history
+      forget <id>                 Soft-forget a memory (closes valid_to)
+      history [id_or_subject]     Show temporal history and Merkle root
+      consolidate [scope flags]   Deduplicate episodic items and promote frequent memories
+      stats                       Show memory statistics and Merkle root
+      export                      Export all persistent memories as JSON
+      import <json_or_path>       Import memories from JSON string or file
+      rpc <json>                  Execute one JSON-RPC 2.0 request
+      --version                   Print version
+
+    Common flags:
+      --data DIR                  Data directory (default: $$BBB_DATA or ~/.blood-brain-barrier)
+      --tier TIER                 working|episodic|semantic|procedural
+      --subject S --predicate P --object O
+      --entity-type T --source S --confidence F --ttl MS
+      --agent A --user U --project P --session S
+      --limit N --budget TOKENS --as-of MS --include-superseded
+    """
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ok = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_with_engine(cmd: str, rest: Vec<str>) -> u8
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Fs, std.os.Libc }
+{
+    let eng = try { MemoryEngine.new()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("bbb error: ${e.message()}")
+            return 1u8
+        }
+    }
+
+    if cmd == "mcp" {
+        let _ = try { run_mcp_stdio(mut eng)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bbb mcp: io error")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    if cmd == "serve" {
+        let http_addr = "127.0.0.1:8787"
+        let unix_path: Option<str> = .None
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--http" && i + 1 < rest.len() {
+                http_addr = rest[i + 1].clone()
+                i += 2
+            } else if rest[i] == "--unix" && i + 1 < rest.len() {
+                unix_path = .Some(rest[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if unix_path is .Some(up) {
+            try { run_unix_server(mut eng, up)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bbb serve error: ${e.message()}")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+        try { run_http_server(mut eng, http_addr)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bbb serve io error")
+                return 1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("bbb serve error: ${e.message()}")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    if cmd == "stats" {
+        let r = try { eng.stats()? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<StatsResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "observe" || cmd == "remember" {
+        let wi = WriteInput { tier: if cmd == "remember" { "semantic" } else { "episodic" } }
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i].clone()
+            if a == "--tier" && i + 1 < rest.len() {
+                wi.tier = rest[i + 1].clone()
+                i += 2
+            } else if a == "--subject" && i + 1 < rest.len() {
+                wi.subject = rest[i + 1].clone()
+                i += 2
+            } else if a == "--predicate" && i + 1 < rest.len() {
+                wi.predicate = rest[i + 1].clone()
+                i += 2
+            } else if a == "--object" && i + 1 < rest.len() {
+                wi.object = rest[i + 1].clone()
+                i += 2
+            } else if a == "--entity-type" && i + 1 < rest.len() {
+                wi.entity_type = rest[i + 1].clone()
+                i += 2
+            } else if a == "--source" && i + 1 < rest.len() {
+                wi.source = rest[i + 1].clone()
+                i += 2
+            } else if a == "--confidence" && i + 1 < rest.len() {
+                wi.confidence = std.num.parse_f64(rest[i + 1]) ?? 1.0
+                i += 2
+            } else if a == "--ttl" && i + 1 < rest.len() {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(rest[i + 1])?) } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None
+                }
+                if parsed is .Some(ms) {
+                    wi.ttl_ms = .Some(ms)
+                }
+                i += 2
+            } else if a == "--agent" && i + 1 < rest.len() {
+                wi.scope.agent = rest[i + 1].clone()
+                i += 2
+            } else if a == "--user" && i + 1 < rest.len() {
+                wi.scope.user = rest[i + 1].clone()
+                i += 2
+            } else if a == "--project" && i + 1 < rest.len() {
+                wi.scope.project = rest[i + 1].clone()
+                i += 2
+            } else if a == "--session" && i + 1 < rest.len() {
+                wi.scope.session = rest[i + 1].clone()
+                i += 2
+            } else if a == "--tag" && i + 1 < rest.len() {
+                wi.tags.push(rest[i + 1].clone())
+                i += 2
+            } else if wi.content.is_empty() {
+                wi.content = move a
+                i += 1
+            } else {
+                wi.content = "${wi.content} ${a}"
+                i += 1
+            }
+        }
+        let r = try {
+            if cmd == "remember" { eng.remember(wi)? } else { eng.observe(wi)? }
+        } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<WriteResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "recall" {
+        let q = RecallQuery {}
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i].clone()
+            if a == "--limit" && i + 1 < rest.len() {
+                q.limit = std.num.parse_u64(rest[i + 1]) ?? 10
+                i += 2
+            } else if a == "--budget" && i + 1 < rest.len() {
+                q.token_budget = std.num.parse_u64(rest[i + 1]) ?? 0
+                i += 2
+            } else if a == "--as-of" && i + 1 < rest.len() {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(rest[i + 1])?) } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None
+                }
+                if parsed is .Some(ms) {
+                    q.as_of = .Some(ms)
+                }
+                i += 2
+            } else if a == "--tier" && i + 1 < rest.len() {
+                q.tiers.push(rest[i + 1].clone())
+                i += 2
+            } else if a == "--agent" && i + 1 < rest.len() {
+                q.scope.agent = rest[i + 1].clone()
+                i += 2
+            } else if a == "--user" && i + 1 < rest.len() {
+                q.scope.user = rest[i + 1].clone()
+                i += 2
+            } else if a == "--project" && i + 1 < rest.len() {
+                q.scope.project = rest[i + 1].clone()
+                i += 2
+            } else if a == "--session" && i + 1 < rest.len() {
+                q.scope.session = rest[i + 1].clone()
+                i += 2
+            } else if a == "--include-superseded" {
+                q.include_superseded = true
+                i += 1
+            } else if q.query.is_empty() {
+                q.query = move a
+                i += 1
+            } else {
+                q.query = "${q.query} ${a}"
+                i += 1
+            }
+        }
+        let r = try { eng.recall(q)? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<RecallResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "supersede" {
+        if rest.len() < 2 {
+            std.sys.Stdio.eprintln("usage: bbb supersede <id> <content>")
+            return 1u8
+        }
+        let old_id = rest[0].clone()
+        let wi = WriteInput { content: rest[1].clone() }
+        let r = try { eng.supersede(old_id, wi)? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<WriteResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "forget" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("usage: bbb forget <id>")
+            return 1u8
+        }
+        let r = try { eng.forget(rest[0])? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<ForgetResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "history" {
+        let key = ""
+        let scope = Scope.empty()
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i].clone()
+            if a == "--agent" && i + 1 < rest.len() {
+                scope.agent = rest[i + 1].clone()
+                i += 2
+            } else if a == "--user" && i + 1 < rest.len() {
+                scope.user = rest[i + 1].clone()
+                i += 2
+            } else if a == "--project" && i + 1 < rest.len() {
+                scope.project = rest[i + 1].clone()
+                i += 2
+            } else if a == "--session" && i + 1 < rest.len() {
+                scope.session = rest[i + 1].clone()
+                i += 2
+            } else if key.is_empty() {
+                key = move a
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        let r = try { eng.history(key, scope)? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<HistoryResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "consolidate" {
+        let scope = Scope.empty()
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i].clone()
+            if a == "--agent" && i + 1 < rest.len() {
+                scope.agent = rest[i + 1].clone()
+                i += 2
+            } else if a == "--user" && i + 1 < rest.len() {
+                scope.user = rest[i + 1].clone()
+                i += 2
+            } else if a == "--project" && i + 1 < rest.len() {
+                scope.project = rest[i + 1].clone()
+                i += 2
+            } else if a == "--session" && i + 1 < rest.len() {
+                scope.session = rest[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        let r = try { eng.consolidate(scope)? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<ConsolidateResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "export" {
+        let r = try { eng.export_records(Scope.empty())? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<ExportBundle>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "import" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("usage: bbb import <json_or_file>")
+            return 1u8
+        }
+        let arg = rest[0].clone()
+        let raw = if arg.starts_with("{") {
+            arg
+        } else {
+            try { std.sys.Fs.read_text(arg)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("error: cannot read $arg"); return 1u8 }
+            }
+        }
+        let bundle = try { std.json.decode<ExportBundle>(raw)? } catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("error: invalid export JSON"); return 1u8 }
+        }
+        let r = try { eng.import_records(bundle)? } catch {
+            e => { std.sys.Stdio.eprintln("error: ${e.message()}"); return 1u8 }
+        }
+        write_stdout("${std.json.encode<ImportResult>(r)}\n")
+        return 0u8
+    }
+
+    if cmd == "rpc" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("usage: bbb rpc <json>")
+            return 1u8
+        }
+        if handle_jsonrpc_payload(mut eng, rest[0]) is .Some(reply) {
+            write_stdout("${reply}\n")
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    std.sys.Stdio.eprintln(usage_text())
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_stdout(usage_text())
+            return 0u8
+        }
+
+        // Extract global --data DIR before or after command
+        let flag_dir: Option<str> = .None
+        let filtered: Vec<str> = []
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--data" && i + 1 < args.len() {
+                flag_dir = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                filtered.push(args[i].clone())
+                i += 1
+            }
+        }
+
+        if filtered.is_empty() {
+            write_stdout(usage_text())
+            return 0u8
+        }
+
+        let cmd = filtered[0].clone()
+        if cmd == "--version" || cmd == "-V" || cmd == "version" {
+            write_stdout("blood-brain-barrier ${BBB_VERSION}\n")
+            return 0u8
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            write_stdout(usage_text())
+            return 0u8
+        }
+
+        let rest: Vec<str> = if filtered.len() > 1 {
+            filtered.slice(1, filtered.len())
+        } else {
+            []
+        }
+
+        let data_dir = resolve_data_dir(flag_dir)
+        let rc: u8 = try {
+            provide {
+                Storage.Kv(data_dir),
+                DecayPolicy.Standard,
+                WritePolicy.Standard,
+                Ranker.Hybrid,
+                Embedder.None,
+            } {
+                run_with_engine(cmd, rest)
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bbb storage error: ${e.message()}")
+                1u8
+            }
+        }
+        rc
+    }
+}

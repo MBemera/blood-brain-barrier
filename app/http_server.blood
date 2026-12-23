@@ -1,0 +1,248 @@
+namespace bbb
+
+/// Parses a `host:port` string into an IPv4 `std.sys.SocketAddr`.
+pub fn parse_http_bind(addr: str) -> std.sys.SocketAddr fails { BbbError } {
+    let parts = addr.split(":")
+    if parts.len() != 2 {
+        fail BbbError.InvalidInput("expected host:port, got: $addr")
+    }
+    let host = if parts[0] == "localhost" { "127.0.0.1" } else { parts[0].clone() }
+    let ip = try { std.sys.Ipv4Addr.parse(host)? } catch {
+        std.Malformed { .. } => fail BbbError.InvalidInput("invalid IPv4 address: $host")
+    }
+    let port_u64 = try { std.num.parse_u64(parts[1])? } catch {
+        _ => fail BbbError.InvalidInput("invalid port: ${parts[1]}")
+    }
+    if port_u64 > 65535 {
+        fail BbbError.InvalidInput("port out of range: ${parts[1]}")
+    }
+    std.sys.SocketAddr.V4 { ip, port: port_u64.to_u16() }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 {
+        return .None
+    }
+    for i in 0..(buf.len - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+/// Dispatches an HTTP method + path + body to the MCP or REST handlers.
+pub fn dispatch_http_request(
+    mut eng: MemoryEngine,
+    method: http.Method,
+    path: str,
+    body: str,
+) -> http.Response
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock }
+{
+    if method == http.Method.Options {
+        return http.Response.no_content()
+            .with_header("Access-Control-Allow-Origin", "*")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Content-Type")
+    }
+
+    if method == http.Method.Get && (path == "/health" || path == "/") {
+        return json_response(200u16, "{\"status\":\"ok\",\"version\":\"${BBB_VERSION}\"}")
+    }
+
+    if method == http.Method.Get && path == "/v1/stats" {
+        let r = try { eng.stats()? } catch { e => return json_response(500u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<StatsResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/mcp" {
+        match handle_jsonrpc_payload(mut eng, body) {
+            .Some(reply) => return json_response(200u16, reply),
+            .None => return http.Response.empty(202u16),
+        }
+    }
+
+    if method == http.Method.Post && path == "/v1/observe" {
+        let p = try { std.json.decode<WriteInput>(body)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.observe(p)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<WriteResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/remember" {
+        let p = try { std.json.decode<WriteInput>(body)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.remember(p)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<WriteResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/recall" {
+        let p = try { std.json.decode<RecallQuery>(body)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.recall(p)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<RecallResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/supersede" {
+        let p = try { std.json.decode<SupersedeParams>(body)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let wi = WriteInput {
+            tier: p.tier.clone(),
+            scope: p.scope.clone(),
+            content: p.content.clone(),
+            subject: p.subject.clone(),
+            predicate: p.predicate.clone(),
+            object: p.object.clone(),
+            entity_type: p.entity_type.clone(),
+            tags: p.tags.clone(),
+            source: p.source.clone(),
+            confidence: p.confidence,
+            valid_from: p.valid_from,
+            embedding: p.embedding.clone(),
+        }
+        let r = try { eng.supersede(p.id, wi)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<WriteResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/forget" {
+        let p = try { std.json.decode<ForgetParams>(body)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.forget(p.id)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<ForgetResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/consolidate" {
+        let raw = if body.trim().is_empty() { "{}" } else { body.clone() }
+        let p = try { std.json.decode<ConsolidateParams>(raw)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.consolidate(p.scope)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<ConsolidateResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/history" {
+        let raw = if body.trim().is_empty() { "{}" } else { body.clone() }
+        let p = try { std.json.decode<HistoryParams>(raw)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let key = if !p.id.is_empty() { p.id.clone() } else { p.subject.clone() }
+        let r = try { eng.history(key, p.scope)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<HistoryResult>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/export" {
+        let raw = if body.trim().is_empty() { "{}" } else { body.clone() }
+        let p = try { std.json.decode<ExportParams>(raw)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.export_records(p.scope)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<ExportBundle>(r))
+    }
+
+    if method == http.Method.Post && path == "/v1/import" {
+        let p = try { std.json.decode<ExportBundle>(body)? } catch {
+            std.json.Bad { .. } => return json_response(400u16, r#"{"error":"invalid JSON body"}"#)
+        }
+        let r = try { eng.import_records(p)? } catch { e => return json_response(400u16, "{\"error\":${std.json.encode<str>(e.message())}}") }
+        return json_response(200u16, std.json.encode<ImportResult>(r))
+    }
+
+    json_response(404u16, r#"{"error":"not found"}"#)
+}
+
+priv fn handle_http_conn(mut eng: MemoryEngine, move conn: std.os.Fd)
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Net }
+{
+    defer std.sys.Net.close_quiet(move conn)
+
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end_opt: Option<u64> = .None
+
+    // Read until end of HTTP headers
+    while hdr_end_opt.is_none() {
+        tmp.clear()
+        let n = try { std.sys.Net.recv(conn, mut tmp)? } catch { std.sys.IoError { .. } => return }
+        if n == 0 {
+            return
+        }
+        rx.push_bytes(tmp)
+        hdr_end_opt = find_header_end(rx)
+        if rx.len() > 65536 {
+            return
+        }
+    }
+
+    let .Some(hdr_end) = hdr_end_opt else { return }
+    let head = try { http.parse_head(rx, hdr_end)? } catch {
+        _ => {
+            let tx = std.bytes.Bytes.new()
+            let date = http.date_header(std.sys.Clock.wall())
+            http.write_response(mut tx, json_response(400u16, r#"{"error":"bad request"}"#), date, true, http.BodyMode.Full)
+            let _sent = try { std.sys.Net.send(conn, tx)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        }
+    }
+
+    // Read remaining body bytes if Content-Length > buffered body
+    let need_total = hdr_end + head.content_length
+    while rx.len() < need_total {
+        tmp.clear()
+        let n = try { std.sys.Net.recv(conn, mut tmp)? } catch { std.sys.IoError { .. } => return }
+        if n == 0 {
+            break
+        }
+        rx.push_bytes(tmp)
+        if rx.len() > 16_777_216 {
+            return
+        }
+    }
+
+    let raw = rx.view_of()
+    let path_start = head.target.off.to_u64()
+    let path_end = path_start + head.path_len.to_u64()
+    let path = if path_end <= raw.len {
+        std.text.from_utf8_slice(raw[path_start..path_end]) ?? "/"
+    } else {
+        "/"
+    }
+    let body_end = if need_total <= raw.len { need_total } else { raw.len }
+    let body = if hdr_end <= body_end {
+        std.text.from_utf8_slice(raw[hdr_end..body_end]) ?? ""
+    } else {
+        ""
+    }
+
+    let resp = dispatch_http_request(mut eng, head.method, path, body)
+    let tx = std.bytes.Bytes.with_capacity(512)
+    let date = http.date_header(std.sys.Clock.wall())
+    let body_mode = if head.method == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    http.write_response(mut tx, move resp, date, true, body_mode)
+    let _sent = try { std.sys.Net.send(conn, tx)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs the Streamable HTTP MCP + REST server on `bind_addr` (e.g. `127.0.0.1:8787`).
+pub fn run_http_server(mut eng: MemoryEngine, bind_addr: str)
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+    fails { BbbError, std.sys.IoError }
+{
+    let addr = parse_http_bind(bind_addr)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.eprintln("bbb listening on http://${bind_addr} (port ${bound_port})")
+    while true {
+        let conn = std.sys.Net.accept(listener)?
+        handle_http_conn(mut eng, move conn)
+    }
+}

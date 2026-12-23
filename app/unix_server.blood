@@ -1,0 +1,92 @@
+namespace bbb
+
+/// Handles a single Unix domain socket connection speaking newline-delimited JSON-RPC 2.0
+/// (the same JSON-RPC + MCP core as `run_mcp_stdio`).
+pub fn handle_unix_conn(mut eng: MemoryEngine, move conn: std.os.Fd)
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    defer std.os.close_quiet(move conn)
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.with_capacity(4096)
+
+    while true {
+        buf.clear()
+        let n = try { std.sys.Net.recv(conn, mut buf)? } catch {
+            std.sys.IoError { .. } => return
+        }
+        if n == 0 {
+            if !pending.is_empty() {
+                let line = (pending.to_str() ?? "").trim()
+                if !line.is_empty() {
+                    if handle_jsonrpc_payload(mut eng, line) is .Some(reply) {
+                        let out = "${reply}\n"
+                        let _ok = try {
+                            std.os.write_all(conn, std.bytes.of_str(out))?
+                            true
+                        } catch {
+                            std.os.Errno { .. } => false
+                        }
+                    }
+                }
+            }
+            return
+        }
+        pending.push_bytes(buf)
+        let raw = pending.view_of()
+        let start: u64 = 0
+        for i in 0..raw.len {
+            if raw[i] == 10u8 { // '\n'
+                let line_slice = raw[start..i]
+                let line_s = (std.text.from_utf8_slice(line_slice) ?? "").trim()
+                if !line_s.is_empty() {
+                    if handle_jsonrpc_payload(mut eng, line_s) is .Some(reply) {
+                        let out = "${reply}\n"
+                        let ok = try {
+                            std.os.write_all(conn, std.bytes.of_str(out))?
+                            true
+                        } catch {
+                            std.os.Errno { .. } => false
+                        }
+                        if !ok {
+                            return
+                        }
+                    }
+                }
+                start = i + 1
+            }
+        }
+        if start > 0 {
+            let rem = std.bytes.Bytes.new()
+            if start < raw.len {
+                rem.push_bytes(raw[start..raw.len])
+            }
+            pending = move rem
+        }
+    }
+}
+
+/// Runs a newline-delimited JSON-RPC 2.0 server listening on a Unix domain socket.
+pub fn run_unix_server(mut eng: MemoryEngine, sock_path: str)
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.os.Libc }
+    fails { BbbError }
+{
+    if sock_path.is_empty() {
+        fail BbbError.InvalidInput("unix socket path is required")
+    }
+    std.os.unlink_quiet(sock_path)
+    let listener = try { std.os.unix_listen(sock_path, 128i32)? } catch {
+        e => fail BbbError.Storage("failed to listen on unix socket ${sock_path}: ${std.text.show(e)}")
+    }
+    defer {
+        std.os.close_quiet(move listener)
+        std.os.unlink_quiet(sock_path)
+    }
+    std.sys.Stdio.eprintln("bbb listening on unix://${sock_path}")
+    while true {
+        let conn = try { std.os.unix_accept(listener)? } catch {
+            e => fail BbbError.Storage("unix accept failed on ${sock_path}: ${std.text.show(e)}")
+        }
+        handle_unix_conn(mut eng, move conn)
+    }
+}

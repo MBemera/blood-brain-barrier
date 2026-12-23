@@ -1,0 +1,51 @@
+namespace bbb
+
+/// Key-value pair returned by storage scans.
+@derive(std.Eq, std.Show)
+pub struct KvPair {
+    pub key: str
+    pub val: str
+}
+
+/// Swappable persistent storage service (KV-backed in production, in-memory in tests).
+pub shareable service Storage {
+    fn get_raw(key: str) -> Option<str> fails { BbbError }
+    fn put_raw(key: str, val: str) fails { BbbError }
+    fn delete_raw(key: str) fails { BbbError }
+    fn scan_prefix_raw(prefix: str) -> Vec<KvPair> fails { BbbError }
+    fn snapshot_seq() -> u64 fails { BbbError }
+    fn flush() fails { BbbError }
+}
+
+/// Swappable decay policy service.
+pub shareable service DecayPolicy default DecayPolicy.Standard {
+    fn decay_score(rec: MemoryRecord, now_ms: u64) -> f64
+}
+
+/// Swappable write and contradiction/promotion policy service.
+pub shareable service WritePolicy default WritePolicy.Standard {
+    fn is_contradiction(existing: MemoryRecord, incoming: MemoryRecord) -> bool
+    fn should_promote(rec: MemoryRecord, occurrence_count: u64) -> bool
+}
+
+/// Swappable retrieval/ranking service.
+pub shareable service Ranker default Ranker.Hybrid {
+    fn rank(
+        query: RecallQuery,
+        candidates: Vec<MemoryRecord>,
+        graph_scores: Map<str, f64>,
+        decay_scores: Map<str, f64>,
+    ) -> Vec<RecallHit>
+}
+
+/// Optional embedder service (default: None; caller-supplied vectors are always accepted).
+pub shareable service Embedder default Embedder.None {
+    fn embed(text: str) -> Option<Vec<f64>>
+}
+
+/// Default no-op embedder layer (no network required).
+pub layer Embedder.None: Embedder {
+    fn embed(_text: str) -> Option<Vec<f64>> {
+        .None
+    }
+}

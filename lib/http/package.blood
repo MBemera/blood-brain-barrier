@@ -1,0 +1,10 @@
+Package {
+    name: "http"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "schedule", caps: [.Clock] }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+    ]
+}

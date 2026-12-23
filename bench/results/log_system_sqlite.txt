@@ -1,0 +1,44 @@
+{
+ "system": "sqlite",
+ "cold_start_ms_runs": [
+  2.121310000802623,
+  1.8508349967305548,
+  2.56846000047517,
+  1.714738998998655,
+  1.8792180017044302,
+  1.8316140012757387,
+  1.7540580010972917
+ ],
+ "cold_start_ms_median": 1.8508349967305548,
+ "cold_start_ms": 1.6854399982548784,
+ "ingest_ms": {
+  "n": 1000,
+  "p50": 0.3883839999616612,
+  "p95": 0.6162690006021876,
+  "p99": 0.8257230001618154,
+  "mean": 0.4155641410507087
+ },
+ "recall_ms": {
+  "n": 200,
+  "p50": 0.5645819983328693,
+  "p95": 0.8896580002328847,
+  "p99": 0.9411020000698045,
+  "mean": 0.6019822550842946
+ },
+ "tokens_per_recall_at10": 382.77,
+ "disk_bytes_after_load": 323584,
+ "server_peak_rss_kb": null,
+ "process_tree_peak_rss_kb": 32728,
+ "footprint_bytes": 32435068,
+ "crash_recovery": {
+  "killed_after": 200,
+  "total_planned": 300,
+  "survived": 200,
+  "child_exit": -9,
+  "child_log": "killing after 200"
+ },
+ "temporal": {
+  "supported": false,
+  "note": "no temporal validity / as_of / supersede API exposed by this system's interface used here"
+ }
+}

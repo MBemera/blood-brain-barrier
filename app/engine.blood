@@ -1,0 +1,895 @@
+namespace bbb
+
+pub const BBB_VERSION: str = "0.1.0"
+pub const DEFAULT_WORKING_CAPACITY: u64 = 256
+pub const DEFAULT_WORKING_TTL_MS: u64 = 1_800_000
+priv const REC_PREFIX: str = "rec:"
+
+/// Core four-tier dynamic memory engine.
+/// Persistent state lives in the swappable `Storage` service; working memory,
+/// semantic graph, and Merkle history live in-process and are rebuilt from `Storage` on open.
+pub struct MemoryEngine {
+    priv working: cache.Cache<str, MemoryRecord>
+    priv working_keys: Vec<str>
+    priv graph: graph.DiGraph<str, str>
+    priv node_ids: Map<str, graph.NodeId>
+    priv merkle_ids: Vec<str>
+    priv merkle_seen: Set<str>
+}
+
+pub fn MemoryEngine.new(
+    working_capacity: u64 = DEFAULT_WORKING_CAPACITY,
+    working_ttl_ms: u64 = DEFAULT_WORKING_TTL_MS,
+) -> MemoryEngine needs { Storage } fails { BbbError } {
+    let cap = if working_capacity == 0 { 1 } else { working_capacity }
+    let cfg = cache.Config {
+        max_entries: cap,
+        ttl_ns: working_ttl_ms * 1_000_000,
+    }
+    let working = try { cache.Cache.new<str, MemoryRecord>(cfg)? } catch {
+        _ => fail BbbError.InvalidInput("invalid working cache config")
+    }
+    let eng = MemoryEngine {
+        working: move working,
+        working_keys: [],
+        graph: graph.DiGraph.new<str, str>(),
+        node_ids: Map.new<str, graph.NodeId>(),
+        merkle_ids: [],
+        merkle_seen: Set.new<str>(),
+    }
+    eng.rebuild_indexes()?
+    eng
+}
+
+/// Rebuilds the in-memory semantic graph and Merkle leaf list from persistent `Storage`.
+pub fn MemoryEngine.rebuild_indexes(mut eng: MemoryEngine) needs { Storage } fails { BbbError } {
+    eng.graph.clear()
+    eng.node_ids = Map.new<str, graph.NodeId>()
+    eng.merkle_ids = []
+    eng.merkle_seen = Set.new<str>()
+
+    let pairs = Storage.scan_prefix_raw(REC_PREFIX)?
+    // Sort by key for deterministic Merkle tree ordering across reopens
+    pairs.sort_by(|a: KvPair, b: KvPair| -> Ordering { a.key.cmp(b.key) })
+    for i in 0..pairs.len() {
+        let rec = decode_record(pairs[i].val)?
+        eng.index_record(rec)
+    }
+}
+
+priv fn decode_record(raw: str) -> MemoryRecord fails { BbbError } {
+    try { std.json.decode<MemoryRecord>(raw)? } catch {
+        std.json.Bad { .. } => fail BbbError.Codec("failed to decode memory record")
+    }
+}
+
+priv fn rec_key(id: str) -> str {
+    "${REC_PREFIX}${id}"
+}
+
+priv fn clamp_valid_to(target: u64, floor: u64) -> u64 {
+    if target >= floor { target } else { floor }
+}
+
+priv fn MemoryEngine.ensure_node(mut eng: MemoryEngine, name: str) -> Option<graph.NodeId> {
+    if name.is_empty() {
+        return .None
+    }
+    if eng.node_ids.lookup(name) is .Some(nid) {
+        return .Some(nid)
+    }
+    let res = try { eng.graph.add_node(name.clone())? } catch {
+        graph.Error.CapacityExceeded | graph.Error.InvalidNode { .. } | graph.Error.InvalidEdge { .. } | graph.Error.Cycle { .. } | graph.Error.NegativeWeight { .. } | graph.Error.NonFiniteWeight { .. } | graph.Error.NegativeCycle { .. } | graph.Error.DistanceOverflow => return .None
+    }
+    eng.node_ids.insert(name.clone(), res)
+    .Some(res)
+}
+
+priv fn MemoryEngine.index_record(mut eng: MemoryEngine, rec: MemoryRecord) {
+    if eng.merkle_seen.insert(rec.id.clone()) {
+        eng.merkle_ids.push(rec.id.clone())
+    }
+    // Only active semantic/procedural/structured records populate graph edges
+    if rec.valid_to.is_none() {
+        if !rec.subject.is_empty() {
+            let s_node = eng.ensure_node(rec.subject)
+            if !rec.object.is_empty() && !rec.predicate.is_empty() {
+                let o_node = eng.ensure_node(rec.object)
+                if s_node is .Some(sn) {
+                    if o_node is .Some(on) {
+                        let _ = try { eng.graph.add_edge(sn, on, rec.predicate.clone())? } catch {
+                            graph.Error.CapacityExceeded | graph.Error.InvalidNode { .. } | graph.Error.InvalidEdge { .. } | graph.Error.Cycle { .. } | graph.Error.NegativeWeight { .. } | graph.Error.NonFiniteWeight { .. } | graph.Error.NegativeCycle { .. } | graph.Error.DistanceOverflow => graph.EdgeId { raw: 0 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes the current RFC 6962 / BLAKE3 Merkle root over all persistent record IDs.
+pub fn MemoryEngine.merkle_root(eng: MemoryEngine) -> str {
+    let hasher = merkle.RootHasher.new(merkle.HashAlg.Blake3)
+    for i in 0..eng.merkle_ids.len() {
+        hasher.push_leaf(eng.merkle_ids[i])
+    }
+    hasher.root().to_hex()
+}
+
+priv fn MemoryEngine.purge_working(mut eng: MemoryEngine, now_ms_val: u64) -> u64 {
+    let now_ns = now_ms_val * 1_000_000
+    let purged = eng.working.purge_expired(now_ns)
+    let alive: Vec<str> = []
+    for i in 0..eng.working_keys.len() {
+        let k = eng.working_keys[i].clone()
+        if eng.working.contains_at(k, now_ns) {
+            alive.push(move k)
+        }
+    }
+    eng.working_keys = move alive
+    purged
+}
+
+priv fn MemoryEngine.load_all_persistent(eng: MemoryEngine) -> Vec<MemoryRecord> needs { Storage } fails { BbbError } {
+    let pairs = Storage.scan_prefix_raw(REC_PREFIX)?
+    let out: Vec<MemoryRecord> = Vec.with_capacity<MemoryRecord>(pairs.len())
+    for i in 0..pairs.len() {
+        out.push(decode_record(pairs[i].val)?)
+    }
+    out
+}
+
+/// Core write path used by `observe`, `remember`, and `supersede`.
+pub fn MemoryEngine.write(mut eng: MemoryEngine, input: WriteInput) -> WriteResult
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let now = now_ms()
+    let tier = tier_from_str(input.tier)
+    let vf = input.valid_from ?? now
+
+    // Build content if omitted but subject/predicate/object provided
+    let content = if !input.content.is_empty() {
+        input.content.clone()
+    } else if !input.subject.is_empty() && !input.predicate.is_empty() && !input.object.is_empty() {
+        "${input.subject} ${input.predicate} ${input.object}"
+    } else if !input.subject.is_empty() {
+        input.subject.clone()
+    } else {
+        fail BbbError.InvalidInput("memory content or subject is required")
+    }
+
+    // Use caller-supplied embedding if present, otherwise consult optional Embedder service
+    let embedding: Vec<f64> = if !input.embedding.is_empty() {
+        input.embedding.clone()
+    } else {
+        Embedder.embed(content) ?? []
+    }
+
+    let id = compute_record_id(RecordIdInput {
+        tier,
+        scope: input.scope.clone(),
+        content: content.clone(),
+        subject: input.subject.clone(),
+        predicate: input.predicate.clone(),
+        object: input.object.clone(),
+        observed_at: now,
+        valid_from: vf,
+    })
+
+    let rec = MemoryRecord {
+        id: id.clone(),
+        tier,
+        scope: input.scope.clone(),
+        content: move content,
+        subject: input.subject.clone(),
+        predicate: input.predicate.clone(),
+        object: input.object.clone(),
+        entity_type: input.entity_type.clone(),
+        tags: input.tags.clone(),
+        source: input.source.clone(),
+        confidence: input.confidence,
+        observed_at: now,
+        valid_from: vf,
+        valid_to: .None,
+        superseded_by: .None,
+        access_count: 0,
+        last_accessed: now,
+        ttl_ms: input.ttl_ms,
+        embedding: move embedding,
+    }
+
+    let superseded_ids: Vec<str> = []
+
+    match tier {
+        Tier.Working => {
+            let now_ns = now * 1_000_000
+            let _ = eng.purge_working(now)
+            match input.ttl_ms {
+                .Some(ttl) => {
+                    let _ = eng.working.put_with_ttl(id.clone(), move rec, ttl * 1_000_000, now_ns)
+                }
+                .None => {
+                    let _ = eng.working.put_at(id.clone(), move rec, now_ns)
+                }
+            }
+            if !eng.working_keys.contains(id) {
+                eng.working_keys.push(id.clone())
+            }
+            WriteResult {
+                id: move id,
+                tier: tier_to_str(tier),
+                observed_at: now,
+                valid_from: vf,
+                superseded_ids: move superseded_ids,
+                merkle_root: eng.merkle_root(),
+            }
+        }
+        _ => {
+            // Check explicit supersede_id first: close old record at incoming valid_from (clamped >= old.valid_from)
+            if input.supersede_id is .Some(old_id) {
+                if Storage.get_raw(rec_key(old_id))? is .Some(old_raw) {
+                    let old_rec = decode_record(old_raw)?
+                    if old_rec.valid_to.is_none() && old_rec.id != rec.id {
+                        old_rec.valid_to = .Some(clamp_valid_to(vf, old_rec.valid_from))
+                        old_rec.superseded_by = .Some(rec.id.clone())
+                        Storage.put_raw(rec_key(old_rec.id), std.json.encode<MemoryRecord>(old_rec))?
+                        superseded_ids.push(old_rec.id.clone())
+                    }
+                }
+            }
+
+            // Detect contradicting records on same scope+subject+predicate with different object
+            // (never delete history; close old records at incoming valid_from, and handle out-of-order arrival).
+            if !rec.subject.is_empty() && !rec.predicate.is_empty() {
+                let all = eng.load_all_persistent()?
+                let next_vf_opt: Option<u64> = .None
+                let next_id_opt: Option<str> = .None
+
+                for i in 0..all.len() {
+                    let ex = all[i].clone()
+                    if ex.id == rec.id {
+                        continue
+                    }
+                    // Skip already-empty intervals (valid_to <= valid_from)
+                    if ex.valid_to is .Some(vt) {
+                        if vt <= ex.valid_from {
+                            continue
+                        }
+                    }
+                    // Check contradiction via WritePolicy (probe as active so historical intervals also stay disjoint)
+                    let ex_probe = ex.clone()
+                    ex_probe.valid_to = .None
+                    if !WritePolicy.is_contradiction(ex_probe, rec) {
+                        continue
+                    }
+
+                    if ex.valid_from <= vf {
+                        let overlaps = match ex.valid_to {
+                            .None => true,
+                            .Some(vt) => vf < vt,
+                        }
+                        if overlaps {
+                            ex.valid_to = .Some(clamp_valid_to(vf, ex.valid_from))
+                            ex.superseded_by = .Some(rec.id.clone())
+                            Storage.put_raw(rec_key(ex.id), std.json.encode<MemoryRecord>(ex))?
+                            if !superseded_ids.contains(ex.id) {
+                                superseded_ids.push(ex.id.clone())
+                            }
+                        }
+                    } else {
+                        // Out-of-order arrival: existing fact starts after incoming valid_from.
+                        // Leave existing fact untouched; track earliest later fact to close incoming.
+                        let is_earlier = match next_vf_opt {
+                            .None => true,
+                            .Some(best_vf) => {
+                                if ex.valid_from < best_vf {
+                                    true
+                                } else if ex.valid_from == best_vf {
+                                    match next_id_opt {
+                                        .None => true,
+                                        .Some(best_id) => ex.id < best_id,
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        if is_earlier {
+                            next_vf_opt = .Some(ex.valid_from)
+                            next_id_opt = .Some(ex.id.clone())
+                        }
+                    }
+                }
+
+                if next_vf_opt is .Some(next_vf) {
+                    rec.valid_to = .Some(clamp_valid_to(next_vf, rec.valid_from))
+                    rec.superseded_by = next_id_opt
+                }
+            }
+
+            // Persist the new record
+            Storage.put_raw(rec_key(rec.id), std.json.encode<MemoryRecord>(rec))?
+            if !superseded_ids.is_empty() {
+                eng.rebuild_indexes()?
+            } else {
+                eng.index_record(rec)
+            }
+
+            WriteResult {
+                id: move id,
+                tier: tier_to_str(tier),
+                observed_at: now,
+                valid_from: vf,
+                superseded_ids: move superseded_ids,
+                merkle_root: eng.merkle_root(),
+            }
+        }
+    }
+}
+
+/// Convenience: observe an episodic event (or working if ttl_ms set and tier="working").
+pub fn MemoryEngine.observe(mut eng: MemoryEngine, input: WriteInput) -> WriteResult
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let w = input.clone()
+    if w.tier.is_empty() {
+        w.tier = "episodic"
+    }
+    eng.write(w)?
+}
+
+/// Convenience: remember a semantic (or procedural) fact.
+pub fn MemoryEngine.remember(mut eng: MemoryEngine, input: WriteInput) -> WriteResult
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let w = input.clone()
+    if w.tier.is_empty() || w.tier == "episodic" {
+        w.tier = "semantic"
+    }
+    eng.write(w)?
+}
+
+/// Explicitly supersedes an existing record with a new record.
+pub fn MemoryEngine.supersede(mut eng: MemoryEngine, old_id: str, input: WriteInput) -> WriteResult
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let old_raw_opt = Storage.get_raw(rec_key(old_id))?
+    let .Some(old_raw) = old_raw_opt else {
+        fail BbbError.NotFound("record not found: $old_id")
+    }
+    let old_rec = decode_record(old_raw)?
+    let w = input.clone()
+    if w.tier.is_empty() {
+        w.tier = tier_to_str(old_rec.tier)
+    }
+    if w.subject.is_empty() {
+        w.subject = old_rec.subject.clone()
+    }
+    if w.predicate.is_empty() {
+        w.predicate = old_rec.predicate.clone()
+    }
+    w.supersede_id = .Some(old_id.clone())
+    eng.write(w)?
+}
+
+/// Soft-forgets a record by closing `valid_to = now` (never deletes persistent history).
+pub fn MemoryEngine.forget(mut eng: MemoryEngine, id: str) -> ForgetResult
+    needs { Storage, std.sys.Clock }
+    fails { BbbError }
+{
+    let now = now_ms()
+    let now_ns = now * 1_000_000
+    // Check working memory first
+    if eng.working.remove_at(id, now_ns).is_some() {
+        return ForgetResult { id: id.clone(), valid_to: now, found: true }
+    }
+    // Persistent record: close valid_to without deleting (clamped >= valid_from)
+    if Storage.get_raw(rec_key(id))? is .Some(raw) {
+        let rec = decode_record(raw)?
+        let close_at = clamp_valid_to(now, rec.valid_from)
+        if rec.valid_to.is_none() {
+            rec.valid_to = .Some(close_at)
+            Storage.put_raw(rec_key(rec.id), std.json.encode<MemoryRecord>(rec))?
+            eng.rebuild_indexes()?
+        }
+        return ForgetResult { id: id.clone(), valid_to: close_at, found: true }
+    }
+    ForgetResult { id: id.clone(), valid_to: now, found: false }
+}
+
+priv fn tier_matches_filter(t: Tier, filter: Vec<str>) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    let ts = tier_to_str(t)
+    for i in 0..filter.len() {
+        if tier_to_str(tier_from_str(filter[i])) == ts {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes graph expansion scores over `eng.graph` for candidates related to query terms.
+priv fn MemoryEngine.compute_graph_scores(
+    eng: MemoryEngine,
+    query: RecallQuery,
+    candidates: Vec<MemoryRecord>,
+) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new<str, f64>()
+    if !query.expand_graph || query.query.is_empty() || eng.graph.node_count() == 0 {
+        return out
+    }
+    let q_toks = tokenize(query.query)
+    if q_toks.is_empty() {
+        return out
+    }
+
+    // Find seed nodes whose name matches any query token (case-insensitive substring or exact)
+    let seed_nodes: Vec<graph.NodeId> = []
+    let node_keys = eng.node_ids.keys_view()
+    for i in 0..node_keys.len {
+        let name = node_keys[i].clone()
+        let name_toks = tokenize(name)
+        let matched = false
+        for qi in 0..q_toks.len() {
+            for ni in 0..name_toks.len() {
+                if q_toks[qi] == name_toks[ni] {
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            if eng.node_ids.lookup(name) is .Some(nid) {
+                seed_nodes.push(nid)
+            }
+        }
+    }
+
+    if seed_nodes.is_empty() {
+        return out
+    }
+
+    // Collect 1-hop neighbor entity names (both outgoing and incoming edges)
+    let entity_boost: Map<str, f64> = Map.new<str, f64>()
+    for i in 0..seed_nodes.len() {
+        let sn = seed_nodes[i]
+        if eng.graph.node_weight(sn) is .Some(w) {
+            entity_boost.insert(w.to_owned(), 1.0)
+        }
+        let out_edges = try { eng.graph.edges_from(sn)? } catch {
+            graph.Error.InvalidNode { .. } | graph.Error.InvalidEdge { .. } | graph.Error.CapacityExceeded | graph.Error.Cycle { .. } | graph.Error.NegativeWeight { .. } | graph.Error.NonFiniteWeight { .. } | graph.Error.NegativeCycle { .. } | graph.Error.DistanceOverflow => []
+        }
+        for j in 0..out_edges.len() {
+            let target = out_edges[j].to
+            if eng.graph.node_weight(target) is .Some(tw) {
+                let tw_s = tw.to_owned()
+                let prev = entity_boost.lookup(tw_s) ?? 0.0
+                if prev < 0.7 {
+                    entity_boost.insert(move tw_s, 0.7)
+                }
+            }
+        }
+        let in_edges = try { eng.graph.edges_to(sn)? } catch {
+            graph.Error.InvalidNode { .. } | graph.Error.InvalidEdge { .. } | graph.Error.CapacityExceeded | graph.Error.Cycle { .. } | graph.Error.NegativeWeight { .. } | graph.Error.NonFiniteWeight { .. } | graph.Error.NegativeCycle { .. } | graph.Error.DistanceOverflow => []
+        }
+        for j in 0..in_edges.len() {
+            let src = in_edges[j].from
+            if eng.graph.node_weight(src) is .Some(sw) {
+                let sw_s = sw.to_owned()
+                let prev = entity_boost.lookup(sw_s) ?? 0.0
+                if prev < 0.6 {
+                    entity_boost.insert(move sw_s, 0.6)
+                }
+            }
+        }
+    }
+
+    // Map entity boosts onto candidate records
+    for i in 0..candidates.len() {
+        let rec = candidates[i]
+        let best: f64 = 0.0
+        if !rec.subject.is_empty() {
+            let sb = entity_boost.lookup(rec.subject) ?? 0.0
+            if sb > best { best = sb }
+        }
+        if !rec.object.is_empty() {
+            let ob = entity_boost.lookup(rec.object) ?? 0.0
+            if ob > best { best = ob }
+        }
+        if best > 0.0 {
+            out.insert(rec.id.clone(), best)
+        }
+    }
+    out
+}
+
+/// Hybrid recall with temporal `as_of` filtering, graph expansion, RRF ranking, decay weighting,
+/// and token-budget packing.
+pub fn MemoryEngine.recall(mut eng: MemoryEngine, query: RecallQuery) -> RecallResult
+    needs { Storage, DecayPolicy, Ranker, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let now = now_ms()
+    let as_of = query.as_of ?? now
+    let is_historical = query.as_of.is_some()
+    let _ = eng.purge_working(now)
+
+    let candidates: Vec<MemoryRecord> = []
+
+    // 1. Gather working memory candidates
+    let now_ns = now * 1_000_000
+    for i in 0..eng.working_keys.len() {
+        let k = eng.working_keys[i].clone()
+        if eng.working.peek_at(k, now_ns) is .Some(rec) {
+            if Scope.matches(query.scope, rec.scope)
+                && tier_matches_filter(rec.tier, query.tiers)
+                && (query.include_superseded || rec.is_valid_at(as_of))
+            {
+                candidates.push(move rec)
+            }
+        }
+    }
+
+    // 2. Gather persistent candidates
+    let persistent = eng.load_all_persistent()?
+    for i in 0..persistent.len() {
+        let rec = persistent[i].clone()
+        if Scope.matches(query.scope, rec.scope)
+            && tier_matches_filter(rec.tier, query.tiers)
+            && (query.include_superseded || rec.is_valid_at(as_of))
+        {
+            candidates.push(move rec)
+        }
+    }
+
+    let total_candidates = candidates.len()
+
+    // Populate query_vector via Embedder if caller did not supply one
+    let eff_query = query.clone()
+    if eff_query.query_vector.is_empty() && !eff_query.query.is_empty() {
+        if Embedder.embed(eff_query.query) is .Some(v) {
+            eff_query.query_vector = move v
+        }
+    }
+
+    // Compute graph and decay scores
+    let graph_scores = eng.compute_graph_scores(eff_query, candidates)
+    let decay_scores: Map<str, f64> = Map.new<str, f64>()
+    for i in 0..candidates.len() {
+        let d = DecayPolicy.decay_score(candidates[i], as_of)
+        decay_scores.insert(candidates[i].id.clone(), d)
+    }
+
+    let ranked = Ranker.rank(eff_query, candidates, graph_scores, decay_scores)
+
+    // Pack into limit and token_budget (~4 chars/token)
+    let limit = if query.limit == 0 { 10 } else { query.limit }
+    let budget = query.token_budget
+    let packed: Vec<RecallHit> = []
+    let tokens_used: u64 = 0
+    let truncated = false
+
+    for i in 0..ranked.len() {
+        if packed.len() >= limit {
+            truncated = true
+            break
+        }
+        let hit = ranked[i].clone()
+        let hit_tokens = hit.provenance.estimated_tokens
+        if budget > 0 && tokens_used + hit_tokens > budget {
+            truncated = true
+            continue
+        }
+        tokens_used += hit_tokens
+        packed.push(move hit)
+    }
+
+    // Update access_count / last_accessed only when reinforcement is explicitly requested on live recalls
+    if query.reinforce && !is_historical {
+        for i in 0..packed.len() {
+            let rec = packed[i].record.clone()
+            match rec.tier {
+                Tier.Working => {
+                    let _ = eng.working.get_at(rec.id, now_ns)
+                }
+                _ => {
+                    rec.access_count += 1
+                    rec.last_accessed = now
+                    Storage.put_raw(rec_key(rec.id), std.json.encode<MemoryRecord>(rec))?
+                    packed[i].record.access_count = rec.access_count
+                    packed[i].record.last_accessed = rec.last_accessed
+                    packed[i].provenance.access_count = rec.access_count
+                }
+            }
+        }
+    }
+
+    RecallResult {
+        hits: move packed,
+        total_candidates,
+        tokens_used,
+        token_budget: budget,
+        truncated,
+        as_of,
+    }
+}
+
+/// Consolidates memory deterministically:
+/// 1. Purges expired working-tier entries.
+/// 2. Deduplicates active episodic records with identical scope + content.
+/// 3. Promotes frequent episodic items (per `WritePolicy.should_promote`) to Semantic tier.
+pub fn MemoryEngine.consolidate(mut eng: MemoryEngine, scope: Scope) -> ConsolidateResult
+    needs { Storage, WritePolicy, std.sys.Clock }
+    fails { BbbError }
+{
+    let now = now_ms()
+    let expired_working = eng.purge_working(now)
+
+    let all = eng.load_all_persistent()?
+    // Sort deterministically by observed_at asc, id asc
+    all.sort_by(|a: MemoryRecord, b: MemoryRecord| -> Ordering {
+        if a.observed_at < b.observed_at {
+            Ordering.Less
+        } else if a.observed_at > b.observed_at {
+            Ordering.Greater
+        } else {
+            a.id.cmp(b.id)
+        }
+    })
+
+    // Group active episodic records matching scope by (scope, content)
+    let groups: Map<str, Vec<MemoryRecord>> = Map.new<str, Vec<MemoryRecord>>()
+    let group_keys: Vec<str> = []
+    for i in 0..all.len() {
+        let rec = all[i].clone()
+        if rec.tier == Tier.Episodic && rec.valid_to.is_none() && Scope.matches(scope, rec.scope) {
+            let gkey = "${rec.scope.agent}\x00${rec.scope.user}\x00${rec.scope.project}\x00${rec.scope.session}\x00${rec.content}"
+            if groups.lookup(gkey) is .Some(list) {
+                list.push(move rec)
+                groups.insert(move gkey, move list)
+            } else {
+                let list: Vec<MemoryRecord> = [move rec]
+                group_keys.push(gkey.clone())
+                groups.insert(move gkey, move list)
+            }
+        }
+    }
+
+    group_keys.sort()
+
+    let deduplicated_ids: Vec<str> = []
+    let promoted_ids: Vec<str> = []
+
+    for gi in 0..group_keys.len() {
+        let gk = group_keys[gi].clone()
+        if groups.lookup(gk) is .Some(list) {
+            let count = list.len()
+            let canonical = list[0].clone()
+            let total_access: u64 = 0
+            let max_conf: f64 = canonical.confidence
+            let min_vf: u64 = canonical.valid_from
+            for j in 0..count {
+                total_access += list[j].access_count
+                if list[j].confidence > max_conf {
+                    max_conf = list[j].confidence
+                }
+                if list[j].valid_from < min_vf {
+                    min_vf = list[j].valid_from
+                }
+            }
+
+            if WritePolicy.should_promote(canonical, count) {
+                // Promote to Semantic tier and supersede all episodic copies at the promoted valid_from
+                let sem_id = compute_record_id(RecordIdInput {
+                    tier: Tier.Semantic,
+                    scope: canonical.scope.clone(),
+                    content: canonical.content.clone(),
+                    subject: canonical.subject.clone(),
+                    predicate: canonical.predicate.clone(),
+                    object: canonical.object.clone(),
+                    observed_at: now,
+                    valid_from: min_vf,
+                })
+                let sem = MemoryRecord {
+                    id: sem_id.clone(),
+                    tier: Tier.Semantic,
+                    scope: canonical.scope.clone(),
+                    content: canonical.content.clone(),
+                    subject: canonical.subject.clone(),
+                    predicate: canonical.predicate.clone(),
+                    object: canonical.object.clone(),
+                    entity_type: canonical.entity_type.clone(),
+                    tags: canonical.tags.clone(),
+                    source: "consolidation",
+                    confidence: max_conf,
+                    observed_at: now,
+                    valid_from: min_vf,
+                    valid_to: .None,
+                    superseded_by: .None,
+                    access_count: total_access,
+                    last_accessed: now,
+                    ttl_ms: .None,
+                    embedding: canonical.embedding.clone(),
+                }
+                Storage.put_raw(rec_key(sem.id), std.json.encode<MemoryRecord>(sem))?
+                promoted_ids.push(sem_id.clone())
+
+                for j in 0..count {
+                    let ep = list[j].clone()
+                    ep.valid_to = .Some(clamp_valid_to(sem.valid_from, ep.valid_from))
+                    ep.superseded_by = .Some(sem_id.clone())
+                    Storage.put_raw(rec_key(ep.id), std.json.encode<MemoryRecord>(ep))?
+                    if j > 0 {
+                        deduplicated_ids.push(ep.id.clone())
+                    }
+                }
+            } else if count > 1 {
+                // Deduplicate without promoting: close duplicates at canonical.valid_from (clamped >= dup.valid_from)
+                for j in 1..count {
+                    let dup = list[j].clone()
+                    dup.valid_to = .Some(clamp_valid_to(canonical.valid_from, dup.valid_from))
+                    dup.superseded_by = .Some(canonical.id.clone())
+                    Storage.put_raw(rec_key(dup.id), std.json.encode<MemoryRecord>(dup))?
+                    deduplicated_ids.push(dup.id.clone())
+                }
+            }
+        }
+    }
+
+    if !promoted_ids.is_empty() || !deduplicated_ids.is_empty() {
+        eng.rebuild_indexes()?
+    }
+
+    // Count active records
+    let final_all = eng.load_all_persistent()?
+    let total_active: u64 = eng.working.len()
+    for i in 0..final_all.len() {
+        if final_all[i].valid_to.is_none() {
+            total_active += 1
+        }
+    }
+
+    ConsolidateResult {
+        promoted_ids: move promoted_ids,
+        deduplicated_ids: move deduplicated_ids,
+        expired_working,
+        total_active,
+        merkle_root: eng.merkle_root(),
+    }
+}
+
+/// Returns full temporal history (including superseded/forgotten records) for an ID, subject, or scope.
+pub fn MemoryEngine.history(eng: MemoryEngine, id_or_subject: str, scope: Scope) -> HistoryResult
+    needs { Storage }
+    fails { BbbError }
+{
+    let all = eng.load_all_persistent()?
+    let matched: Vec<MemoryRecord> = []
+    for i in 0..all.len() {
+        let rec = all[i].clone()
+        if !Scope.matches(scope, rec.scope) {
+            continue
+        }
+        if id_or_subject.is_empty()
+            || rec.id == id_or_subject
+            || rec.subject == id_or_subject
+            || (rec.superseded_by is .Some(sb) && sb == id_or_subject)
+        {
+            matched.push(move rec)
+        }
+    }
+    matched.sort_by(|a: MemoryRecord, b: MemoryRecord| -> Ordering {
+        if a.observed_at < b.observed_at {
+            Ordering.Less
+        } else if a.observed_at > b.observed_at {
+            Ordering.Greater
+        } else if a.valid_from < b.valid_from {
+            Ordering.Less
+        } else if a.valid_from > b.valid_from {
+            Ordering.Greater
+        } else {
+            a.id.cmp(b.id)
+        }
+    })
+    let count = matched.len()
+    HistoryResult {
+        records: move matched,
+        merkle_root: eng.merkle_root(),
+        count,
+    }
+}
+
+/// Exports all persistent records matching `scope`.
+pub fn MemoryEngine.export_records(eng: MemoryEngine, scope: Scope) -> ExportBundle
+    needs { Storage, std.sys.Clock }
+    fails { BbbError }
+{
+    let all = eng.load_all_persistent()?
+    let out: Vec<MemoryRecord> = []
+    for i in 0..all.len() {
+        if Scope.matches(scope, all[i].scope) {
+            out.push(all[i].clone())
+        }
+    }
+    out.sort_by(|a: MemoryRecord, b: MemoryRecord| -> Ordering { a.id.cmp(b.id) })
+    ExportBundle {
+        version: "bbb/1",
+        exported_at: now_ms(),
+        merkle_root: eng.merkle_root(),
+        records: move out,
+    }
+}
+
+/// Imports records idempotently from an `ExportBundle`.
+pub fn MemoryEngine.import_records(mut eng: MemoryEngine, bundle: ExportBundle) -> ImportResult
+    needs { Storage }
+    fails { BbbError }
+{
+    let imported: u64 = 0
+    let skipped: u64 = 0
+    for i in 0..bundle.records.len() {
+        let rec = bundle.records[i].clone()
+        let k = rec_key(rec.id)
+        if Storage.get_raw(k)?.is_some() {
+            skipped += 1
+        } else {
+            Storage.put_raw(k, std.json.encode<MemoryRecord>(rec))?
+            imported += 1
+        }
+    }
+    if imported > 0 {
+        eng.rebuild_indexes()?
+    }
+    ImportResult {
+        imported,
+        skipped,
+        merkle_root: eng.merkle_root(),
+    }
+}
+
+/// Returns engine statistics including tier counts, graph size, MVCC snapshot seq, and Merkle root.
+pub fn MemoryEngine.stats(mut eng: MemoryEngine) -> StatsResult
+    needs { Storage, std.sys.Clock }
+    fails { BbbError }
+{
+    let now = now_ms()
+    let _ = eng.purge_working(now)
+    let all = eng.load_all_persistent()?
+    let working_count = eng.working.len()
+    let episodic_count: u64 = 0
+    let semantic_count: u64 = 0
+    let procedural_count: u64 = 0
+    let active_records: u64 = working_count
+
+    for i in 0..all.len() {
+        let rec = all[i]
+        if rec.valid_to.is_none() {
+            active_records += 1
+            match rec.tier {
+                Tier.Episodic => episodic_count += 1,
+                Tier.Semantic => semantic_count += 1,
+                Tier.Procedural => procedural_count += 1,
+                Tier.Working => working_count += 1,
+            }
+        }
+    }
+
+    StatsResult {
+        version: BBB_VERSION,
+        total_records: all.len() + eng.working.len(),
+        active_records,
+        working_count,
+        episodic_count,
+        semantic_count,
+        procedural_count,
+        graph_nodes: eng.graph.node_count(),
+        graph_edges: eng.graph.edge_count(),
+        snapshot_seq: Storage.snapshot_seq()?,
+        merkle_root: eng.merkle_root(),
+    }
+}

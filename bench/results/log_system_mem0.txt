@@ -1,0 +1,46 @@
+Failed to load spaCy lemma model: spaCy is not installed. Install it with: pip install mem0ai[nlp]
+Failed to load spaCy full model: spaCy is not installed. Install it with: pip install mem0ai[nlp]
+{
+ "system": "mem0",
+ "cold_start_ms_runs": [
+  1207.1310419996735,
+  1206.9440160012164,
+  1189.2587170004845,
+  1268.1866310012992,
+  1192.1881580019544,
+  1171.7833430011524,
+  1239.3966449999425
+ ],
+ "cold_start_ms_median": 1206.9440160012164,
+ "cold_start_ms": 1263.983590000862,
+ "ingest_ms": {
+  "n": 1000,
+  "p50": 1.452511001843959,
+  "p95": 1.9489130027068313,
+  "p99": 2.7890950004803017,
+  "mean": 1.607239451019268
+ },
+ "recall_ms": {
+  "n": 200,
+  "p50": 17.18773800166673,
+  "p95": 17.61712599909515,
+  "p99": 20.964359999197768,
+  "mean": 17.65805281478606
+ },
+ "tokens_per_recall_at10": 368.69,
+ "disk_bytes_after_load": 4612754,
+ "server_peak_rss_kb": null,
+ "process_tree_peak_rss_kb": 188908,
+ "footprint_bytes": 98429313,
+ "crash_recovery": {
+  "killed_after": 200,
+  "total_planned": 300,
+  "survived": 200,
+  "child_exit": -9,
+  "child_log": "killing after 200"
+ },
+ "temporal": {
+  "supported": false,
+  "note": "no temporal validity / as_of / supersede API exposed by this system's interface used here"
+ }
+}

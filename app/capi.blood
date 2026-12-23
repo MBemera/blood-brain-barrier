@@ -1,0 +1,135 @@
+namespace bbb
+
+extern service CAlloc {
+    fn malloc(size: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc"
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+}
+
+priv fn alloc_c_bytes(data: [u8]) -> std.ffi.MutPtr<u8> needs { CAlloc, std.Unsafe } {
+    let n = data.len
+    let ptr = CAlloc.malloc(std.ffi.CSize.from_u64(n + 1))
+    if ptr.is_null() {
+        return ptr
+    }
+    for i in 0..n {
+        ptr.add(i).write(data[i])
+    }
+    ptr.add(n).write(0u8)
+    ptr
+}
+
+priv fn read_c_str_from_handle(handle: u64) -> Option<str> needs { std.Unsafe } {
+    if handle == 0 {
+        return .None
+    }
+    let ptr = std.ffi.Ptr.from_raw<u8>(handle)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 4096 {
+        let b = ptr.add(i).read()
+        if b == 0u8 {
+            break
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Opens/initializes a BBB store at `data_dir` (UTF-8 slice: `ptr, len`).
+/// Returns a non-zero opaque handle on success, or `0` on failure.
+@export("bbb_open")
+pub fn bbb_open(data_dir: [u8]) -> u64 {
+    let dir_s = try { std.text.from_utf8_slice(data_dir)? } catch {
+        std.Malformed { .. } => return 0
+    }
+    if dir_s.is_empty() {
+        return 0
+    }
+    let ok = provide { std.sys.Host } {
+        try {
+            provide {
+                Storage.Kv(dir_s),
+                DecayPolicy.Standard,
+                WritePolicy.Standard,
+                Ranker.Hybrid,
+                Embedder.None,
+            } {
+                let _eng = MemoryEngine.new()?
+                true
+            }
+        } catch {
+            BbbError.Storage(_) | BbbError.NotFound(_) | BbbError.InvalidInput(_) | BbbError.Codec(_) => false
+        }
+    }
+    if !ok {
+        return 0
+    }
+    provide { std.Unsafe, CAlloc } {
+        let p = alloc_c_bytes(dir_s)
+        p.raw()
+    }
+}
+
+/// Executes a JSON-RPC 2.0 request against `handle`.
+/// Returns a newly allocated NUL-terminated UTF-8 JSON response pointer (free with `bbb_free`),
+/// and writes its byte length (excluding NUL) to `out_len`. Returns NULL on error or notification.
+@export("bbb_call")
+pub fn bbb_call(handle: u64, request_json: [u8], mut out_len: u64) -> std.ffi.MutPtr<u8> {
+    out_len = 0
+    let dir_opt: Option<str> = provide { std.Unsafe } {
+        read_c_str_from_handle(handle)
+    }
+    let .Some(dir_s) = dir_opt else {
+        return std.ffi.MutPtr.null<u8>()
+    }
+    let req_s = try { std.text.from_utf8_slice(request_json)? } catch {
+        std.Malformed { .. } => return std.ffi.MutPtr.null<u8>()
+    }
+    let reply_opt: Option<str> = provide { std.sys.Host } {
+        try {
+            provide {
+                Storage.Kv(dir_s),
+                DecayPolicy.Standard,
+                WritePolicy.Standard,
+                Ranker.Hybrid,
+                Embedder.None,
+            } {
+                let eng = MemoryEngine.new()?
+                handle_jsonrpc_payload(mut eng, req_s)
+            }
+        } catch {
+            e => .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":${std.json.encode<str>(e.message())}}}")
+        }
+    }
+    let .Some(reply) = reply_opt else {
+        return std.ffi.MutPtr.null<u8>()
+    }
+    out_len = reply.len()
+    provide { std.Unsafe, CAlloc } {
+        alloc_c_bytes(reply)
+    }
+}
+
+/// Frees a response buffer returned by `bbb_call`.
+@export("bbb_free")
+pub fn bbb_free(ptr: std.ffi.MutPtr<u8>) {
+    if ptr.is_null() {
+        return
+    }
+    provide { CAlloc } {
+        CAlloc.free(ptr)
+    }
+}
+
+/// Closes a handle returned by `bbb_open`.
+@export("bbb_close")
+pub fn bbb_close(handle: u64) {
+    if handle == 0 {
+        return
+    }
+    provide { std.Unsafe, CAlloc } {
+        let ptr = std.ffi.MutPtr.from_raw<u8>(handle)
+        CAlloc.free(ptr)
+    }
+}

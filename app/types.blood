@@ -1,0 +1,345 @@
+namespace bbb
+
+/// Four memory tiers supported by Blood Brain Barrier.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum Tier {
+    Working
+    Episodic
+    Semantic
+    Procedural
+}
+
+pub fn tier_from_str(s: str) -> Tier {
+    if s == "working" || s == "Working" {
+        Tier.Working
+    } else if s == "episodic" || s == "Episodic" {
+        Tier.Episodic
+    } else if s == "semantic" || s == "Semantic" {
+        Tier.Semantic
+    } else if s == "procedural" || s == "Procedural" {
+        Tier.Procedural
+    } else {
+        Tier.Episodic
+    }
+}
+
+pub fn tier_to_str(t: Tier) -> str {
+    match t {
+        Tier.Working => "working",
+        Tier.Episodic => "episodic",
+        Tier.Semantic => "semantic",
+        Tier.Procedural => "procedural",
+    }
+}
+
+/// Multi-tenant scoping for memory isolation. Empty fields act as wildcards in queries.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct Scope {
+    pub agent: str = ""
+    pub user: str = ""
+    pub project: str = ""
+    pub session: str = ""
+}
+
+pub fn Scope.empty() -> Scope {
+    Scope {}
+}
+
+pub fn Scope.matches(filter: Scope, target: Scope) -> bool {
+    if !filter.agent.is_empty() && filter.agent != target.agent {
+        return false
+    }
+    if !filter.user.is_empty() && filter.user != target.user {
+        return false
+    }
+    if !filter.project.is_empty() && filter.project != target.project {
+        return false
+    }
+    if !filter.session.is_empty() && filter.session != target.session {
+        return false
+    }
+    true
+}
+
+pub fn Scope.same_exact(a: Scope, b: Scope) -> bool {
+    a.agent == b.agent
+        && a.user == b.user
+        && a.project == b.project
+        && a.session == b.session
+}
+
+/// Core memory record stored across all four tiers.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryRecord {
+    pub id: str
+    pub tier: Tier
+    pub scope: Scope
+    pub content: str
+    pub subject: str = ""
+    pub predicate: str = ""
+    pub object: str = ""
+    pub entity_type: str = ""
+    pub tags: Vec<str> = []
+    pub source: str = "agent"
+    pub confidence: f64 = 1.0
+    pub observed_at: u64 = 0
+    pub valid_from: u64 = 0
+    pub valid_to: Option<u64> = .None
+    pub superseded_by: Option<str> = .None
+    pub access_count: u64 = 0
+    pub last_accessed: u64 = 0
+    pub ttl_ms: Option<u64> = .None
+    pub embedding: Vec<f64> = []
+}
+
+/// Checks whether a record is temporally valid at `t_ms`.
+pub fn MemoryRecord.is_valid_at(r: MemoryRecord, t_ms: u64) -> bool {
+    if r.valid_from > t_ms {
+        return false
+    }
+    match r.valid_to {
+        .None => true,
+        .Some(vt) => t_ms < vt,
+    }
+}
+
+/// Input for creating or observing a memory record.
+@derive(std.Json)
+pub struct WriteInput {
+    pub tier: str = "episodic"
+    pub scope: Scope = Scope {}
+    pub content: str = ""
+    pub subject: str = ""
+    pub predicate: str = ""
+    pub object: str = ""
+    pub entity_type: str = ""
+    pub tags: Vec<str> = []
+    pub source: str = "agent"
+    pub confidence: f64 = 1.0
+    pub valid_from: Option<u64> = .None
+    pub ttl_ms: Option<u64> = .None
+    pub embedding: Vec<f64> = []
+    pub supersede_id: Option<str> = .None
+}
+
+/// Query parameters for hybrid recall.
+@derive(std.Json)
+pub struct RecallQuery {
+    pub query: str = ""
+    pub scope: Scope = Scope {}
+    pub tiers: Vec<str> = []
+    pub as_of: Option<u64> = .None
+    pub include_superseded: bool = false
+    pub limit: u64 = 10
+    pub token_budget: u64 = 0
+    pub query_vector: Vec<f64> = []
+    pub expand_graph: bool = true
+    pub reinforce: bool = false
+    pub expand_neighbors: bool = true
+}
+
+/// Signal breakdown for provenance and explainability.
+@derive(Copy, std.Json)
+pub struct ScoreBreakdown {
+    pub rrf: f64 = 0.0
+    pub bm25: f64 = 0.0
+    pub fuzzy: f64 = 0.0
+    pub graph: f64 = 0.0
+    pub cosine: f64 = 0.0
+    pub decay: f64 = 1.0
+    pub final_score: f64 = 0.0
+}
+
+/// Provenance metadata returned with every recalled memory.
+@derive(std.Json)
+pub struct Provenance {
+    pub id: str
+    pub tier: str
+    pub source: str
+    pub observed_at: u64
+    pub valid_from: u64
+    pub valid_to: Option<u64> = .None
+    pub superseded_by: Option<str> = .None
+    pub confidence: f64
+    pub access_count: u64
+    pub estimated_tokens: u64
+    pub scores: ScoreBreakdown
+}
+
+/// A single recall result with record and provenance.
+@derive(std.Json)
+pub struct RecallHit {
+    pub record: MemoryRecord
+    pub score: f64
+    pub provenance: Provenance
+}
+
+/// Full recall response including token budget accounting.
+@derive(std.Json)
+pub struct RecallResult {
+    pub hits: Vec<RecallHit>
+    pub total_candidates: u64
+    pub tokens_used: u64
+    pub token_budget: u64
+    pub truncated: bool
+    pub as_of: u64
+}
+
+/// Result of a write/observe/remember/supersede operation.
+@derive(std.Json)
+pub struct WriteResult {
+    pub id: str
+    pub tier: str
+    pub observed_at: u64
+    pub valid_from: u64
+    pub superseded_ids: Vec<str>
+    pub merkle_root: str
+}
+
+/// Result of a forget operation (closes valid_to, never deletes history).
+@derive(std.Json)
+pub struct ForgetResult {
+    pub id: str
+    pub valid_to: u64
+    pub found: bool
+}
+
+/// Result of consolidation.
+@derive(std.Json)
+pub struct ConsolidateResult {
+    pub promoted_ids: Vec<str>
+    pub deduplicated_ids: Vec<str>
+    pub expired_working: u64
+    pub total_active: u64
+    pub merkle_root: str
+}
+
+/// History response for a record or subject.
+@derive(std.Json)
+pub struct HistoryResult {
+    pub records: Vec<MemoryRecord>
+    pub merkle_root: str
+    pub count: u64
+}
+
+/// Export bundle for portable backup/restore.
+@derive(std.Json)
+pub struct ExportBundle {
+    pub version: str = "bbb/1"
+    pub exported_at: u64 = 0
+    pub merkle_root: str = ""
+    pub records: Vec<MemoryRecord> = []
+}
+
+/// Import result.
+@derive(std.Json)
+pub struct ImportResult {
+    pub imported: u64
+    pub skipped: u64
+    pub merkle_root: str
+}
+
+/// Stats response for `bbb.stats`.
+@derive(std.Json)
+pub struct StatsResult {
+    pub version: str
+    pub total_records: u64
+    pub active_records: u64
+    pub working_count: u64
+    pub episodic_count: u64
+    pub semantic_count: u64
+    pub procedural_count: u64
+    pub graph_nodes: u64
+    pub graph_edges: u64
+    pub snapshot_seq: u64
+    pub merkle_root: str
+}
+
+/// Domain error type for BBB operations.
+@derive(std.Eq, std.Show)
+pub enum BbbError {
+    Storage(str)
+    NotFound(str)
+    InvalidInput(str)
+    Codec(str)
+}
+
+pub fn BbbError.message(e: BbbError) -> str {
+    match e {
+        BbbError.Storage(m) => m.clone(),
+        BbbError.NotFound(m) => m.clone(),
+        BbbError.InvalidInput(m) => m.clone(),
+        BbbError.Codec(m) => m.clone(),
+    }
+}
+
+/// Estimates token count as ~4 chars/token (minimum 1 for non-empty text).
+pub fn estimate_tokens(text: str) -> u64 {
+    if text.is_empty() {
+        0
+    } else {
+        (text.len() + 3) / 4
+    }
+}
+
+/// Formats a 32-byte digest as 64 lowercase hex characters.
+pub fn bytes32_to_hex(d: [u8; 32]) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = d[i]
+        out.push_byte(hex_chars.byte((b >> 4).to_u64()))
+        out.push_byte(hex_chars.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Inputs used to compute a deterministic BLAKE3 content hash ID for a memory record.
+pub struct RecordIdInput {
+    pub tier: Tier
+    pub scope: Scope
+    pub content: str
+    pub subject: str = ""
+    pub predicate: str = ""
+    pub object: str = ""
+    pub observed_at: u64 = 0
+    pub valid_from: u64 = 0
+}
+
+/// Computes a deterministic BLAKE3 content hash ID for a memory record.
+pub fn compute_record_id(input: RecordIdInput) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(tier_to_str(input.tier))
+    h.update("\x00")
+    h.update(input.scope.agent)
+    h.update("\x00")
+    h.update(input.scope.user)
+    h.update("\x00")
+    h.update(input.scope.project)
+    h.update("\x00")
+    h.update(input.scope.session)
+    h.update("\x00")
+    h.update(input.content)
+    h.update("\x00")
+    h.update(input.subject)
+    h.update("\x00")
+    h.update(input.predicate)
+    h.update("\x00")
+    h.update(input.object)
+    h.update("\x00")
+    let ts_buf = std.bytes.Bytes.with_capacity(16)
+    ts_buf.push_u64_le(input.observed_at)
+    ts_buf.push_u64_le(input.valid_from)
+    h.update(ts_buf)
+    bytes32_to_hex(h.finish())
+}
+
+/// Returns current wall-clock time in milliseconds from the active `std.sys.Clock` service.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000).to_u64()
+    }
+}

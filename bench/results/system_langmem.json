@@ -1,0 +1,44 @@
+{
+ "system": "langmem",
+ "cold_start_ms_runs": [
+  2.0765689987456426,
+  2.0351260027382523,
+  2.0377250002638903,
+  2.014556001086021,
+  2.0780319973709993,
+  2.0483980006247293,
+  2.088446999550797
+ ],
+ "cold_start_ms_median": 2.0483980006247293,
+ "cold_start_ms": 2.108128999680048,
+ "ingest_ms": {
+  "n": 1000,
+  "p50": 0.05116900138091296,
+  "p95": 0.08726999658392742,
+  "p99": 0.11747100143111311,
+  "mean": 0.05575234299249132
+ },
+ "recall_ms": {
+  "n": 200,
+  "p50": 3.836472998955287,
+  "p95": 4.099645997484913,
+  "p99": 12.981580999621656,
+  "mean": 4.317139415034035
+ },
+ "tokens_per_recall_at10": 310.525,
+ "disk_bytes_after_load": 94431,
+ "server_peak_rss_kb": null,
+ "process_tree_peak_rss_kb": 69804,
+ "footprint_bytes": 15635577,
+ "crash_recovery": {
+  "killed_after": 200,
+  "total_planned": 300,
+  "survived": 0,
+  "child_exit": -9,
+  "child_log": "killing after 200"
+ },
+ "temporal": {
+  "supported": false,
+  "note": "no temporal validity / as_of / supersede API exposed by this system's interface used here"
+ }
+}

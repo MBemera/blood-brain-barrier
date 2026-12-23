@@ -1,0 +1,72 @@
+namespace bbb
+
+/// Default half-life for exponential decay: 7 days in milliseconds.
+pub const DEFAULT_HALF_LIFE_MS: u64 = 604_800_000
+
+/// Computes exponential decay score from observed_at recency, access count, and confidence.
+/// Pure and deterministic for any fixed `now_ms`.
+/// Uses `observed_at` (not `last_accessed`) for recency so recalls cannot pollute ranking.
+pub fn compute_decay_score(rec: MemoryRecord, now_ms: u64, half_life_ms: u64) -> f64 {
+    let ref_time: u64 = rec.observed_at
+    let age_ms: u64 = if now_ms > ref_time { now_ms - ref_time } else { 0 }
+    let hl: f64 = if half_life_ms == 0 { 1.0 } else { half_life_ms.to_f64() }
+    let ln2: f64 = 0.6931471805599453
+    let recency: f64 = std.f64.exp(-ln2 * age_ms.to_f64() / hl)
+    let access_boost: f64 = 1.0 + 0.25 * std.f64.ln(1.0 + rec.access_count.to_f64())
+    let conf: f64 = if rec.confidence < 0.0 {
+        0.0
+    } else if rec.confidence > 1.0 {
+        1.0
+    } else {
+        rec.confidence
+    }
+    let tier_weight: f64 = match rec.tier {
+        Tier.Procedural => 1.2,
+        Tier.Semantic => 1.1,
+        Tier.Working => 1.05,
+        Tier.Episodic => 1.0,
+    }
+    recency * access_boost * conf * tier_weight
+}
+
+/// Standard decay policy (7-day half-life).
+pub layer DecayPolicy.Standard: DecayPolicy {
+    fn decay_score(rec: MemoryRecord, now_ms: u64) -> f64 {
+        compute_decay_score(rec, now_ms, DEFAULT_HALF_LIFE_MS)
+    }
+}
+
+/// Configurable exponential decay policy with custom half-life in ms.
+pub layer DecayPolicy.Exponential(half_life_ms: u64): DecayPolicy {
+    fn decay_score(rec: MemoryRecord, now_ms: u64) -> f64 {
+        compute_decay_score(rec, now_ms, half_life_ms)
+    }
+}
+
+/// Standard write/contradiction/promotion policy:
+/// - Contradiction when same exact scope + non-empty subject & predicate + different object.
+/// - Promotion from episodic to semantic when occurrence_count >= 2 or access_count >= 3.
+pub layer WritePolicy.Standard: WritePolicy {
+    fn is_contradiction(existing: MemoryRecord, incoming: MemoryRecord) -> bool {
+        if existing.valid_to.is_some() {
+            return false
+        }
+        if !Scope.same_exact(existing.scope, incoming.scope) {
+            return false
+        }
+        if existing.subject.is_empty() || existing.predicate.is_empty() {
+            return false
+        }
+        if existing.subject == incoming.subject && existing.predicate == incoming.predicate {
+            return existing.object != incoming.object
+        }
+        false
+    }
+
+    fn should_promote(rec: MemoryRecord, occurrence_count: u64) -> bool {
+        match rec.tier {
+            Tier.Episodic => occurrence_count >= 2 || rec.access_count >= 3,
+            _ => false,
+        }
+    }
+}

@@ -1,0 +1,415 @@
+namespace bbb
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+
+// --- RPC parameter structs ---
+
+@derive(std.Json)
+pub struct SupersedeParams {
+    pub id: str
+    pub tier: str = ""
+    pub scope: Scope = Scope {}
+    pub content: str = ""
+    pub subject: str = ""
+    pub predicate: str = ""
+    pub object: str = ""
+    pub entity_type: str = ""
+    pub tags: Vec<str> = []
+    pub source: str = "agent"
+    pub confidence: f64 = 1.0
+    pub valid_from: Option<u64> = .None
+    pub embedding: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct ForgetParams {
+    pub id: str
+}
+
+@derive(std.Json)
+pub struct ConsolidateParams {
+    pub scope: Scope = Scope {}
+}
+
+@derive(std.Json)
+pub struct HistoryParams {
+    pub id: str = ""
+    pub subject: str = ""
+    pub scope: Scope = Scope {}
+}
+
+@derive(std.Json)
+pub struct ExportParams {
+    pub scope: Scope = Scope {}
+}
+
+// --- MCP wire structs ---
+
+@derive(std.Json)
+pub struct McpServerInfo {
+    pub name: str
+    pub version: str
+}
+
+@derive(Copy, std.Json)
+pub struct McpToolsCap {
+    pub listChanged: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct McpCapabilities {
+    pub tools: McpToolsCap = McpToolsCap {}
+}
+
+@derive(std.Json)
+pub struct McpInitializeResult {
+    pub protocolVersion: str
+    pub capabilities: McpCapabilities
+    pub serverInfo: McpServerInfo
+}
+
+@derive(std.Json)
+pub struct McpTextContent {
+    pub r#type: str = "text"
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct McpToolCallResult {
+    pub content: Vec<McpTextContent>
+    pub isError: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct EmptyObj {}
+
+// --- Helpers ---
+
+priv fn decode_params_or_err<T: std.Json>(params: Option<str>) -> T fails { jsonrpc.RpcError } {
+    let raw = params ?? "{}"
+    try { std.json.decode<T>(raw)? } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid params JSON")
+    }
+}
+
+priv fn bbb_to_rpc_err(e: BbbError) -> jsonrpc.RpcError {
+    match e {
+        BbbError.InvalidInput(m) => jsonrpc.RpcError.invalid_params(m.clone()),
+        BbbError.NotFound(m) => jsonrpc.RpcError.new(-32004i32, m.clone()),
+        BbbError.Storage(m) => jsonrpc.RpcError.internal_error(m.clone()),
+        BbbError.Codec(m) => jsonrpc.RpcError.internal_error(m.clone()),
+    }
+}
+
+priv fn ok_raw_response(move id: jsonrpc.Id, move raw_json: str) -> jsonrpc.Response {
+    try { jsonrpc.Response.ok_raw(id.clone(), move raw_json)? } catch {
+        jsonrpc.Error { .. } => jsonrpc.Response.err(move id, jsonrpc.RpcError.internal_error("failed to encode response"))
+    }
+}
+
+priv fn mcp_text_result(text: str, is_error: bool) -> str {
+    let res = McpToolCallResult {
+        content: [McpTextContent { text: text.clone() }],
+        isError: is_error,
+    }
+    std.json.encode<McpToolCallResult>(res)
+}
+
+/// Extracts `name` and raw JSON string of `arguments` from a `tools/call` params object.
+/// Supports optional `_meta` (stateless MCP protocol metadata) by ignoring extra fields.
+priv fn extract_tool_call(params_raw: str) -> (str, str) fails { jsonrpc.RpcError } {
+    let cur = std.json.Cursor.new(params_raw)
+    let name_cur = try { cur.field("name")? } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("tools/call requires 'name'")
+    }
+    let name = try { name_cur.as_str()? } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("tools/call 'name' must be a string")
+    }
+    let args_json: str = try {
+        let ac = cur.field("arguments")?
+        let raw_b = ac.raw()?
+        std.text.from_utf8_slice(raw_b)?
+    } catch {
+        std.json.Bad { .. } => "{}",
+        std.Malformed { .. } => "{}",
+    }
+    (move name, move args_json)
+}
+
+/// Static JSON catalog for `tools/list`: 7 native BBB tools + 9 `@modelcontextprotocol/server-memory` shim tools.
+pub fn mcp_tools_list_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"tools":["#)
+    // Native BBB tools
+    b.push_str(r#"{"name":"bbb_observe","description":"Record an episodic or working memory observation.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"tier":{"type":"string","enum":["working","episodic","semantic","procedural"]},"scope":{"type":"object"},"subject":{"type":"string"},"predicate":{"type":"string"},"object":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"source":{"type":"string"},"confidence":{"type":"number"},"ttl_ms":{"type":"integer"},"embedding":{"type":"array","items":{"type":"number"}}},"required":["content"]}},"#)
+    b.push_str(r#"{"name":"bbb_remember","description":"Store a semantic fact or procedural rule with contradiction detection.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"tier":{"type":"string","enum":["semantic","procedural","episodic","working"]},"scope":{"type":"object"},"subject":{"type":"string"},"predicate":{"type":"string"},"object":{"type":"string"},"entity_type":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"source":{"type":"string"},"confidence":{"type":"number"},"embedding":{"type":"array","items":{"type":"number"}}}}},"#)
+    b.push_str(r#"{"name":"bbb_recall","description":"Hybrid BM25 + fuzzy + graph + cosine recall with temporal as_of and token budget.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"object"},"tiers":{"type":"array","items":{"type":"string"}},"as_of":{"type":"integer"},"include_superseded":{"type":"boolean"},"limit":{"type":"integer"},"token_budget":{"type":"integer"},"query_vector":{"type":"array","items":{"type":"number"}},"expand_graph":{"type":"boolean"},"reinforce":{"type":"boolean"},"expand_neighbors":{"type":"boolean"}}}},"#)
+    b.push_str(r#"{"name":"bbb_supersede","description":"Explicitly supersede an existing memory record without deleting history.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"subject":{"type":"string"},"predicate":{"type":"string"},"object":{"type":"string"},"confidence":{"type":"number"}},"required":["id"]}},"#)
+    b.push_str(r#"{"name":"bbb_forget","description":"Soft-forget a memory by closing valid_to while preserving history.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},"#)
+    b.push_str(r#"{"name":"bbb_history","description":"Inspect full temporal history including superseded records and Merkle root.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"subject":{"type":"string"},"scope":{"type":"object"}}}},"#)
+    b.push_str(r#"{"name":"bbb_consolidate","description":"Deduplicate episodic records, expire working memory, and promote frequent memories to semantic.","inputSchema":{"type":"object","properties":{"scope":{"type":"object"}}}},"#)
+    // @modelcontextprotocol/server-memory drop-in shim tools
+    b.push_str(r#"{"name":"create_entities","description":"Create multiple new entities in the knowledge graph.","inputSchema":{"type":"object","properties":{"entities":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"entityType":{"type":"string"},"observations":{"type":"array","items":{"type":"string"}}},"required":["name","entityType","observations"]}}},"required":["entities"]}},"#)
+    b.push_str(r#"{"name":"create_relations","description":"Create multiple new relations between entities in the knowledge graph.","inputSchema":{"type":"object","properties":{"relations":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"relationType":{"type":"string"}},"required":["from","to","relationType"]}}},"required":["relations"]}},"#)
+    b.push_str(r#"{"name":"add_observations","description":"Add new observations to existing entities in the knowledge graph.","inputSchema":{"type":"object","properties":{"observations":{"type":"array","items":{"type":"object","properties":{"entityName":{"type":"string"},"contents":{"type":"array","items":{"type":"string"}}},"required":["entityName","contents"]}}},"required":["observations"]}},"#)
+    b.push_str(r#"{"name":"delete_entities","description":"Delete multiple entities and their associated relations from the knowledge graph.","inputSchema":{"type":"object","properties":{"entityNames":{"type":"array","items":{"type":"string"}}},"required":["entityNames"]}},"#)
+    b.push_str(r#"{"name":"delete_observations","description":"Delete specific observations from entities in the knowledge graph.","inputSchema":{"type":"object","properties":{"deletions":{"type":"array","items":{"type":"object","properties":{"entityName":{"type":"string"},"observations":{"type":"array","items":{"type":"string"}}},"required":["entityName","observations"]}}},"required":["deletions"]}},"#)
+    b.push_str(r#"{"name":"delete_relations","description":"Delete multiple relations from the knowledge graph.","inputSchema":{"type":"object","properties":{"relations":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"relationType":{"type":"string"}},"required":["from","to","relationType"]}}},"required":["relations"]}},"#)
+    b.push_str(r#"{"name":"read_graph","description":"Read the entire knowledge graph.","inputSchema":{"type":"object","properties":{}}},"#)
+    b.push_str(r#"{"name":"search_nodes","description":"Search for nodes in the knowledge graph based on a query.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},"#)
+    b.push_str(r#"{"name":"open_nodes","description":"Open specific nodes in the knowledge graph by their names.","inputSchema":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}}},"required":["names"]}}"#)
+    b.push_str(r#"]}"#)
+    b.to_str() ?? r#"{"tools":[]}"#
+}
+
+/// Executes an MCP `tools/call` by tool name and raw JSON arguments.
+priv fn dispatch_mcp_tool(mut eng: MemoryEngine, name: str, move args_json: str) -> str
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock }
+    fails { jsonrpc.RpcError }
+{
+    // Native BBB tools
+    if name == "bbb_observe" {
+        let p = decode_params_or_err<WriteInput>(.Some(args_json))?
+        let res = try { eng.observe(p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<WriteResult>(res), false)
+    }
+    if name == "bbb_remember" {
+        let p = decode_params_or_err<WriteInput>(.Some(args_json))?
+        let res = try { eng.remember(p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<WriteResult>(res), false)
+    }
+    if name == "bbb_recall" {
+        let p = decode_params_or_err<RecallQuery>(.Some(args_json))?
+        let res = try { eng.recall(p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<RecallResult>(res), false)
+    }
+    if name == "bbb_supersede" {
+        let p = decode_params_or_err<SupersedeParams>(.Some(args_json))?
+        let wi = WriteInput {
+            tier: p.tier.clone(),
+            scope: p.scope.clone(),
+            content: p.content.clone(),
+            subject: p.subject.clone(),
+            predicate: p.predicate.clone(),
+            object: p.object.clone(),
+            entity_type: p.entity_type.clone(),
+            tags: p.tags.clone(),
+            source: p.source.clone(),
+            confidence: p.confidence,
+            valid_from: p.valid_from,
+            embedding: p.embedding.clone(),
+        }
+        let res = try { eng.supersede(p.id, wi)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<WriteResult>(res), false)
+    }
+    if name == "bbb_forget" {
+        let p = decode_params_or_err<ForgetParams>(.Some(args_json))?
+        let res = try { eng.forget(p.id)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<ForgetResult>(res), false)
+    }
+    if name == "bbb_history" {
+        let p = decode_params_or_err<HistoryParams>(.Some(args_json))?
+        let key = if !p.id.is_empty() { p.id.clone() } else { p.subject.clone() }
+        let res = try { eng.history(key, p.scope)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<HistoryResult>(res), false)
+    }
+    if name == "bbb_consolidate" {
+        let p = decode_params_or_err<ConsolidateParams>(.Some(args_json))?
+        let res = try { eng.consolidate(p.scope)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<ConsolidateResult>(res), false)
+    }
+
+    // @modelcontextprotocol/server-memory drop-in shim tools
+    if name == "create_entities" {
+        let p = decode_params_or_err<CreateEntitiesArgs>(.Some(args_json))?
+        let res = try { shim_create_entities(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<Vec<ShimEntity>>(res), false)
+    }
+    if name == "create_relations" {
+        let p = decode_params_or_err<CreateRelationsArgs>(.Some(args_json))?
+        let res = try { shim_create_relations(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<Vec<ShimRelation>>(res), false)
+    }
+    if name == "add_observations" {
+        let p = decode_params_or_err<AddObservationsArgs>(.Some(args_json))?
+        let res = try { shim_add_observations(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<Vec<AddedObservationResult>>(res), false)
+    }
+    if name == "delete_entities" {
+        let p = decode_params_or_err<DeleteEntitiesArgs>(.Some(args_json))?
+        let n = try { shim_delete_entities(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result("Entities deleted successfully (${n} records closed)", false)
+    }
+    if name == "delete_observations" {
+        let p = decode_params_or_err<DeleteObservationsArgs>(.Some(args_json))?
+        let n = try { shim_delete_observations(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result("Observations deleted successfully (${n} records closed)", false)
+    }
+    if name == "delete_relations" {
+        let p = decode_params_or_err<DeleteRelationsArgs>(.Some(args_json))?
+        let n = try { shim_delete_relations(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result("Relations deleted successfully (${n} records closed)", false)
+    }
+    if name == "read_graph" {
+        let res = try { shim_read_graph(eng)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<ShimGraph>(res), false)
+    }
+    if name == "search_nodes" {
+        let p = decode_params_or_err<SearchNodesArgs>(.Some(args_json))?
+        let res = try { shim_search_nodes(mut eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<ShimGraph>(res), false)
+    }
+    if name == "open_nodes" {
+        let p = decode_params_or_err<OpenNodesArgs>(.Some(args_json))?
+        let res = try { shim_open_nodes(eng, p)? } catch { e => return mcp_text_result(e.message(), true) }
+        return mcp_text_result(std.json.encode<ShimGraph>(res), false)
+    }
+
+    fail jsonrpc.RpcError.method_not_found_name(name)
+}
+
+/// Dispatches a single JSON-RPC 2.0 request to the BBB + MCP core.
+pub fn dispatch_request(mut eng: MemoryEngine, req: jsonrpc.Request) -> jsonrpc.Response
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock }
+{
+    let id = req.id.clone()
+    let m = req.method
+    let res_raw: str = try {
+        // --- Core BBB JSON-RPC methods ---
+        if m == "memory.observe" {
+            let p = decode_params_or_err<WriteInput>(req.params)?
+            let r = try { eng.observe(p)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<WriteResult>(r)
+        } else if m == "memory.remember" {
+            let p = decode_params_or_err<WriteInput>(req.params)?
+            let r = try { eng.remember(p)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<WriteResult>(r)
+        } else if m == "memory.recall" {
+            let p = decode_params_or_err<RecallQuery>(req.params)?
+            let r = try { eng.recall(p)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<RecallResult>(r)
+        } else if m == "memory.supersede" {
+            let p = decode_params_or_err<SupersedeParams>(req.params)?
+            let wi = WriteInput {
+                tier: p.tier.clone(),
+                scope: p.scope.clone(),
+                content: p.content.clone(),
+                subject: p.subject.clone(),
+                predicate: p.predicate.clone(),
+                object: p.object.clone(),
+                entity_type: p.entity_type.clone(),
+                tags: p.tags.clone(),
+                source: p.source.clone(),
+                confidence: p.confidence,
+                valid_from: p.valid_from,
+                embedding: p.embedding.clone(),
+            }
+            let r = try { eng.supersede(p.id, wi)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<WriteResult>(r)
+        } else if m == "memory.forget" {
+            let p = decode_params_or_err<ForgetParams>(req.params)?
+            let r = try { eng.forget(p.id)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<ForgetResult>(r)
+        } else if m == "memory.consolidate" {
+            let p = decode_params_or_err<ConsolidateParams>(req.params)?
+            let r = try { eng.consolidate(p.scope)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<ConsolidateResult>(r)
+        } else if m == "memory.history" {
+            let p = decode_params_or_err<HistoryParams>(req.params)?
+            let key = if !p.id.is_empty() { p.id.clone() } else { p.subject.clone() }
+            let r = try { eng.history(key, p.scope)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<HistoryResult>(r)
+        } else if m == "memory.export" {
+            let p = decode_params_or_err<ExportParams>(req.params)?
+            let r = try { eng.export_records(p.scope)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<ExportBundle>(r)
+        } else if m == "memory.import" {
+            let p = decode_params_or_err<ExportBundle>(req.params)?
+            let r = try { eng.import_records(p)? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<ImportResult>(r)
+        } else if m == "bbb.stats" {
+            let r = try { eng.stats()? } catch { e => fail bbb_to_rpc_err(e) }
+            std.json.encode<StatsResult>(r)
+        }
+        // --- MCP protocol methods (both legacy initialize and stateless _meta) ---
+        else if m == "initialize" {
+            let init = McpInitializeResult {
+                protocolVersion: MCP_PROTOCOL_VERSION,
+                capabilities: McpCapabilities {},
+                serverInfo: McpServerInfo {
+                    name: "blood-brain-barrier",
+                    version: BBB_VERSION,
+                },
+            }
+            std.json.encode<McpInitializeResult>(init)
+        } else if m == "ping" {
+            std.json.encode<EmptyObj>(EmptyObj {})
+        } else if m == "tools/list" {
+            mcp_tools_list_json()
+        } else if m == "tools/call" {
+            let raw = req.params ?? "{}"
+            let (tname, targs) = extract_tool_call(raw)?
+            dispatch_mcp_tool(mut eng, tname, move targs)?
+        } else {
+            fail jsonrpc.RpcError.method_not_found_name(m)
+        }
+    } catch {
+        err => return jsonrpc.Response.err(move id, move err)
+    }
+    ok_raw_response(move id, move res_raw)
+}
+
+/// Handles a raw JSON-RPC 2.0 payload (single request, notification, or batch).
+/// Returns `.None` for notifications (or all-notification batches).
+pub fn handle_jsonrpc_payload(mut eng: MemoryEngine, payload: str) -> Option<str>
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock }
+{
+    let incoming = try { jsonrpc.parse_incoming(payload)? } catch {
+        jsonrpc.Error { .. } => {
+            let resp = jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.parse_error())
+            let s = jsonrpc.encode_response(resp) ?? r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#
+            return .Some(move s)
+        }
+    }
+    match incoming {
+        jsonrpc.Incoming.Single { item } => match item {
+            jsonrpc.IncomingItem.Request { request } => {
+                let resp = dispatch_request(mut eng, request)
+                let s = jsonrpc.encode_response(resp) ?? r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+                .Some(move s)
+            }
+            jsonrpc.IncomingItem.Notification { .. } => .None,
+            jsonrpc.IncomingItem.Invalid { id, error } => {
+                let resp = jsonrpc.Response.err(id, error)
+                let s = jsonrpc.encode_response(resp) ?? r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#
+                .Some(move s)
+            }
+        },
+        jsonrpc.Incoming.Batch { items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91u8) // '['
+            let count: u64 = 0
+            for i in 0..items.len() {
+                let resp_opt: Option<jsonrpc.Response> = match items[i].clone() {
+                    jsonrpc.IncomingItem.Request { request } => .Some(dispatch_request(mut eng, request)),
+                    jsonrpc.IncomingItem.Notification { .. } => .None,
+                    jsonrpc.IncomingItem.Invalid { id, error } => .Some(jsonrpc.Response.err(id, error)),
+                }
+                if resp_opt is .Some(resp) {
+                    if count > 0 {
+                        out.push_byte(44u8) // ','
+                    }
+                    let encoded = jsonrpc.encode_response(resp) ?? r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+                    out.push_str(encoded)
+                    count += 1
+                }
+            }
+            out.push_byte(93u8) // ']'
+            if count == 0 {
+                .None
+            } else {
+                .Some(out.to_str() ?? "[]")
+            }
+        }
+    }
+}

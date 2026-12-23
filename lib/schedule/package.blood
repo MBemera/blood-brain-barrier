@@ -1,0 +1,5 @@
+Package {
+    name: "schedule"
+    src: "."
+    caps: [.Clock]
+}

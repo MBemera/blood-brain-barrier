@@ -1,0 +1,19 @@
+Workspace {
+    members: [
+        "app"
+        "lib/kv"
+        "lib/graph"
+        "lib/cache"
+        "lib/fuzzy"
+        "lib/trie"
+        "lib/sketch"
+        "lib/merkle"
+        "lib/jsonrpc"
+        "lib/verify"
+        "lib/regex"
+        "lib/http"
+        "lib/tls"
+        "lib/tls_io"
+        "lib/schedule"
+    ]
+}

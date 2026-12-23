@@ -1,0 +1,365 @@
+namespace bbb
+
+/// `@modelcontextprotocol/server-memory` Entity shape.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ShimEntity {
+    pub name: str
+    pub entityType: str = ""
+    pub observations: Vec<str> = []
+}
+
+/// `@modelcontextprotocol/server-memory` Relation shape.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ShimRelation {
+    pub from: str
+    pub to: str
+    pub relationType: str
+}
+
+/// `@modelcontextprotocol/server-memory` KnowledgeGraph shape.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ShimGraph {
+    pub entities: Vec<ShimEntity>
+    pub relations: Vec<ShimRelation>
+}
+
+@derive(std.Json)
+pub struct CreateEntitiesArgs {
+    pub entities: Vec<ShimEntity> = []
+}
+
+@derive(std.Json)
+pub struct CreateRelationsArgs {
+    pub relations: Vec<ShimRelation> = []
+}
+
+@derive(std.Json)
+pub struct AddObservationItem {
+    pub entityName: str
+    pub contents: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct AddObservationsArgs {
+    pub observations: Vec<AddObservationItem> = []
+}
+
+@derive(std.Json)
+pub struct AddedObservationResult {
+    pub entityName: str
+    pub addedObservations: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DeleteEntitiesArgs {
+    pub entityNames: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct DeleteObservationItem {
+    pub entityName: str
+    pub observations: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct DeleteObservationsArgs {
+    pub deletions: Vec<DeleteObservationItem> = []
+}
+
+@derive(std.Json)
+pub struct DeleteRelationsArgs {
+    pub relations: Vec<ShimRelation> = []
+}
+
+@derive(std.Json)
+pub struct SearchNodesArgs {
+    pub query: str = ""
+}
+
+@derive(std.Json)
+pub struct OpenNodesArgs {
+    pub names: Vec<str> = []
+}
+
+priv const SHIM_PRED_ENTITY: str = "mcp:entity"
+priv const SHIM_PRED_OBS: str = "mcp:observation"
+
+/// Creates entities and their initial observations in Semantic memory.
+pub fn shim_create_entities(mut eng: MemoryEngine, args: CreateEntitiesArgs) -> Vec<ShimEntity>
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let created: Vec<ShimEntity> = []
+    for i in 0..args.entities.len() {
+        let ent = args.entities[i].clone()
+        // Record entity header
+        let _ = eng.write(WriteInput {
+            tier: "semantic",
+            content: "${ent.name} (${ent.entityType})",
+            subject: ent.name.clone(),
+            predicate: SHIM_PRED_ENTITY,
+            object: ent.entityType.clone(),
+            entity_type: ent.entityType.clone(),
+            tags: ["mcp-memory", "entity"],
+            source: "mcp-memory-shim",
+        })?
+        // Record each observation
+        for j in 0..ent.observations.len() {
+            let obs = ent.observations[j].clone()
+            let _ = eng.write(WriteInput {
+                tier: "semantic",
+                content: move obs,
+                subject: ent.name.clone(),
+                predicate: SHIM_PRED_OBS,
+                object: "",
+                entity_type: ent.entityType.clone(),
+                tags: ["mcp-memory", "observation"],
+                source: "mcp-memory-shim",
+            })?
+        }
+        created.push(move ent)
+    }
+    created
+}
+
+/// Creates directed relations between entities in Semantic memory (populating `pkg/graph`).
+pub fn shim_create_relations(mut eng: MemoryEngine, args: CreateRelationsArgs) -> Vec<ShimRelation>
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let created: Vec<ShimRelation> = []
+    for i in 0..args.relations.len() {
+        let rel = args.relations[i].clone()
+        let _ = eng.write(WriteInput {
+            tier: "semantic",
+            content: "${rel.from} ${rel.relationType} ${rel.to}",
+            subject: rel.from.clone(),
+            predicate: rel.relationType.clone(),
+            object: rel.to.clone(),
+            tags: ["mcp-memory", "relation"],
+            source: "mcp-memory-shim",
+        })?
+        created.push(move rel)
+    }
+    created
+}
+
+/// Adds observations to existing entities.
+pub fn shim_add_observations(mut eng: MemoryEngine, args: AddObservationsArgs) -> Vec<AddedObservationResult>
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let out: Vec<AddedObservationResult> = []
+    for i in 0..args.observations.len() {
+        let item = args.observations[i].clone()
+        let added: Vec<str> = []
+        for j in 0..item.contents.len() {
+            let c = item.contents[j].clone()
+            let _ = eng.write(WriteInput {
+                tier: "semantic",
+                content: c.clone(),
+                subject: item.entityName.clone(),
+                predicate: SHIM_PRED_OBS,
+                object: "",
+                tags: ["mcp-memory", "observation"],
+                source: "mcp-memory-shim",
+            })?
+            added.push(move c)
+        }
+        out.push(AddedObservationResult {
+            entityName: item.entityName.clone(),
+            addedObservations: move added,
+        })
+    }
+    out
+}
+
+/// Soft-deletes entities (and any observations/relations touching them) by closing `valid_to`.
+pub fn shim_delete_entities(mut eng: MemoryEngine, args: DeleteEntitiesArgs) -> u64
+    needs { Storage, std.sys.Clock }
+    fails { BbbError }
+{
+    let names: Set<str> = Set.new<str>()
+    for i in 0..args.entityNames.len() {
+        let _ = names.insert(args.entityNames[i].clone())
+    }
+    let hist = eng.history("", Scope.empty())?
+    let closed: u64 = 0
+    for i in 0..hist.records.len() {
+        let rec = hist.records[i]
+        if rec.valid_to.is_none()
+            && (names.contains(rec.subject) || names.contains(rec.object))
+        {
+            let _ = eng.forget(rec.id)?
+            closed += 1
+        }
+    }
+    closed
+}
+
+/// Soft-deletes specific observations from entities by closing `valid_to`.
+pub fn shim_delete_observations(mut eng: MemoryEngine, args: DeleteObservationsArgs) -> u64
+    needs { Storage, std.sys.Clock }
+    fails { BbbError }
+{
+    let hist = eng.history("", Scope.empty())?
+    let closed: u64 = 0
+    for d in 0..args.deletions.len() {
+        let del = args.deletions[d]
+        for i in 0..hist.records.len() {
+            let rec = hist.records[i]
+            if rec.valid_to.is_none()
+                && rec.subject == del.entityName
+                && rec.predicate == SHIM_PRED_OBS
+                && del.observations.contains(rec.content)
+            {
+                let _ = eng.forget(rec.id)?
+                closed += 1
+            }
+        }
+    }
+    closed
+}
+
+/// Soft-deletes specific relations by closing `valid_to`.
+pub fn shim_delete_relations(mut eng: MemoryEngine, args: DeleteRelationsArgs) -> u64
+    needs { Storage, std.sys.Clock }
+    fails { BbbError }
+{
+    let hist = eng.history("", Scope.empty())?
+    let closed: u64 = 0
+    for r in 0..args.relations.len() {
+        let rel = args.relations[r]
+        for i in 0..hist.records.len() {
+            let rec = hist.records[i]
+            if rec.valid_to.is_none()
+                && rec.subject == rel.from
+                && rec.predicate == rel.relationType
+                && rec.object == rel.to
+            {
+                let _ = eng.forget(rec.id)?
+                closed += 1
+            }
+        }
+    }
+    closed
+}
+
+/// Builds a `ShimGraph` from active semantic records, optionally restricted to `allowed_names`.
+priv fn build_shim_graph(records: Vec<MemoryRecord>, filter_names: Option<Set<str>>) -> ShimGraph {
+    let entity_types: Map<str, str> = Map.new<str, str>()
+    let entity_obs: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let entity_order: Vec<str> = []
+    let relations: Vec<ShimRelation> = []
+
+    for i in 0..records.len() {
+        let rec = records[i]
+        if rec.valid_to.is_some() || rec.tier != Tier.Semantic {
+            continue
+        }
+        if rec.predicate == SHIM_PRED_ENTITY && !rec.subject.is_empty() {
+            let keep = match filter_names {
+                .None => true,
+                .Some(s) => s.contains(rec.subject),
+            }
+            if keep {
+                if !entity_types.contains(rec.subject) {
+                    entity_order.push(rec.subject.clone())
+                }
+                entity_types.insert(rec.subject.clone(), rec.entity_type.clone())
+            }
+        } else if rec.predicate == SHIM_PRED_OBS && !rec.subject.is_empty() {
+            let keep = match filter_names {
+                .None => true,
+                .Some(s) => s.contains(rec.subject),
+            }
+            if keep {
+                if !entity_types.contains(rec.subject) {
+                    entity_order.push(rec.subject.clone())
+                    entity_types.insert(rec.subject.clone(), rec.entity_type.clone())
+                }
+                let list = entity_obs.lookup(rec.subject) ?? []
+                if !list.contains(rec.content) {
+                    list.push(rec.content.clone())
+                }
+                entity_obs.insert(rec.subject.clone(), move list)
+            }
+        } else if !rec.subject.is_empty() && !rec.predicate.is_empty() && !rec.object.is_empty() {
+            let keep = match filter_names {
+                .None => true,
+                .Some(s) => s.contains(rec.subject) && s.contains(rec.object),
+            }
+            if keep {
+                relations.push(ShimRelation {
+                    from: rec.subject.clone(),
+                    to: rec.object.clone(),
+                    relationType: rec.predicate.clone(),
+                })
+            }
+        }
+    }
+
+    entity_order.sort()
+    let entities: Vec<ShimEntity> = []
+    for i in 0..entity_order.len() {
+        let name = entity_order[i].clone()
+        let etype = entity_types.lookup(name) ?? ""
+        let obs = entity_obs.lookup(name) ?? []
+        entities.push(ShimEntity {
+            name: move name,
+            entityType: move etype,
+            observations: move obs,
+        })
+    }
+
+    ShimGraph {
+        entities: move entities,
+        relations: move relations,
+    }
+}
+
+/// Reads the full active knowledge graph.
+pub fn shim_read_graph(eng: MemoryEngine) -> ShimGraph
+    needs { Storage }
+    fails { BbbError }
+{
+    let hist = eng.history("", Scope.empty())?
+    build_shim_graph(hist.records, .None)
+}
+
+/// Searches nodes using hybrid recall and returns matching entities & relations between them.
+pub fn shim_search_nodes(mut eng: MemoryEngine, args: SearchNodesArgs) -> ShimGraph
+    needs { Storage, DecayPolicy, Ranker, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let res = eng.recall(RecallQuery {
+        query: args.query.clone(),
+        tiers: ["semantic"],
+        limit: 50,
+    })?
+    let matched: Set<str> = Set.new<str>()
+    for i in 0..res.hits.len() {
+        let rec = res.hits[i].record
+        if !rec.subject.is_empty() {
+            let _ = matched.insert(rec.subject.clone())
+        }
+        if !rec.object.is_empty() && rec.predicate != SHIM_PRED_ENTITY {
+            let _ = matched.insert(rec.object.clone())
+        }
+    }
+    let hist = eng.history("", Scope.empty())?
+    build_shim_graph(hist.records, .Some(move matched))
+}
+
+/// Opens specific named nodes and relations between them.
+pub fn shim_open_nodes(eng: MemoryEngine, args: OpenNodesArgs) -> ShimGraph
+    needs { Storage }
+    fails { BbbError }
+{
+    let names: Set<str> = Set.new<str>()
+    for i in 0..args.names.len() {
+        let _ = names.insert(args.names[i].clone())
+    }
+    let hist = eng.history("", Scope.empty())?
+    build_shim_graph(hist.records, .Some(move names))
+}

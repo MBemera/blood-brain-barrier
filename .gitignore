@@ -1,0 +1,54 @@
+# Blood build cache and build output
+.blood/
+**/.blood/
+bin/*
+!bin/bbb.h
+*.o
+*.obj
+*.so
+*.a
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+/bbb
+
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+env/
+
+# Node
+node_modules/
+
+# Benchmark datasets, embedding cache, logs (not committed)
+bench/data/
+bench/cache/
+*.log
+logs/
+
+# Internal agent briefs and logs
+briefs/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+credentials.json
+secrets/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
+.claude/

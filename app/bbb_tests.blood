@@ -1,0 +1,1284 @@
+namespace bbb
+
+// --- Custom fake embedder for testing swappable Embedder service ---
+
+layer Embedder.Fake2D: Embedder {
+    fn embed(text: str) -> Option<Vec<f64>> {
+        if text.contains("alpha") {
+            .Some([1.0, 0.0])
+        } else if text.contains("beta") {
+            .Some([0.0, 1.0])
+        } else {
+            .Some([0.5, 0.5])
+        }
+    }
+}
+
+test "four tiers and working cache TTL + capacity" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let eng = MemoryEngine.new(2, 500)?
+
+        // Working memory bounded to 2 entries and TTL 500ms
+        let w1 = eng.observe(WriteInput { tier: "working", content: "scratchpad one", ttl_ms: .Some(500) })?
+        let w2 = eng.observe(WriteInput { tier: "working", content: "scratchpad two", ttl_ms: .Some(500) })?
+        assert w1.tier == "working"
+        assert w2.tier == "working"
+
+        // Episodic, Semantic, Procedural
+        let ep = eng.observe(WriteInput { tier: "episodic", content: "user ran blood test" })?
+        let sem = eng.remember(WriteInput {
+            tier: "semantic",
+            content: "Blood uses algebraic effects",
+            subject: "Blood",
+            predicate: "uses",
+            object: "algebraic effects",
+        })?
+        let proc = eng.remember(WriteInput {
+            tier: "procedural",
+            content: "Always run blood check and blood test after edits",
+        })?
+        assert ep.tier == "episodic"
+        assert sem.tier == "semantic"
+        assert proc.tier == "procedural"
+        assert ep.id.len() == 64
+
+        let st1 = eng.stats()?
+        assert st1.working_count == 2
+        assert st1.episodic_count == 1
+        assert st1.semantic_count == 1
+        assert st1.procedural_count == 1
+        assert st1.graph_nodes == 2
+        assert st1.graph_edges == 1
+
+        // Adding a 3rd working item evicts 1 due to capacity=2
+        let _w3 = eng.observe(WriteInput { tier: "working", content: "scratchpad three", ttl_ms: .Some(500) })?
+        let st2 = eng.stats()?
+        assert st2.working_count == 2
+
+        // Advance past TTL -> working items expire
+        std.sys.Clock.Test.advance(std.time.millis(600))
+        let st3 = eng.stats()?
+        assert st3.working_count == 0
+        assert st3.semantic_count == 1
+    }
+}
+
+test "temporal as_of queries and superseding contradictions" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let eng = MemoryEngine.new()?
+
+        let r1 = eng.remember(WriteInput {
+            content: "Alice lives in Sydney",
+            subject: "Alice",
+            predicate: "lives_in",
+            object: "Sydney",
+            scope: Scope { user: "u1" },
+        })?
+
+        // Advance time to t=2000 and record a contradicting fact
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let r2 = eng.remember(WriteInput {
+            content: "Alice lives in Melbourne",
+            subject: "Alice",
+            predicate: "lives_in",
+            object: "Melbourne",
+            scope: Scope { user: "u1" },
+        })?
+
+        assert r2.superseded_ids.contains(r1.id)
+
+        // Query as_of t=1500 -> returns Sydney
+        let past = eng.recall(RecallQuery {
+            query: "Alice lives",
+            scope: Scope { user: "u1" },
+            as_of: .Some(1500),
+        })?
+        assert past.hits.len() == 1
+        assert past.hits[0].record.object == "Sydney"
+
+        // Query as_of t=2500 -> returns Melbourne
+        let present = eng.recall(RecallQuery {
+            query: "Alice lives",
+            scope: Scope { user: "u1" },
+            as_of: .Some(2500),
+        })?
+        assert present.hits.len() == 1
+        assert present.hits[0].record.object == "Melbourne"
+
+        // Explicit supersede at t=3000
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let r3 = eng.supersede(r2.id, WriteInput {
+            content: "Alice lives in Brisbane",
+            object: "Brisbane",
+            scope: Scope { user: "u1" },
+        })?
+        assert r3.superseded_ids.contains(r2.id)
+
+        // Soft forget never deletes history
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let fg = eng.forget(r3.id)?
+        assert fg.found
+
+        let hist = eng.history("Alice", Scope { user: "u1" })?
+        assert hist.count == 3
+        assert hist.records[0].object == "Sydney"
+        assert hist.records[0].superseded_by == .Some(r2.id)
+        assert hist.records[1].object == "Melbourne"
+        assert hist.records[1].superseded_by == .Some(r3.id)
+        assert hist.records[2].object == "Brisbane"
+        assert hist.records[2].valid_to.is_some()
+        assert hist.merkle_root.len() == 64
+    }
+}
+
+test "decay monotonicity and consolidation determinism" {
+    // Property-style check: decay score decreases monotonically with age and increases with access/confidence
+    let base_rec = MemoryRecord {
+        id: "abc",
+        tier: Tier.Episodic,
+        scope: Scope.empty(),
+        content: "test",
+        confidence: 0.8,
+        observed_at: 1000,
+        valid_from: 1000,
+        last_accessed: 1000,
+        access_count: 0,
+    }
+    let prev_score = compute_decay_score(base_rec, 1000, 10_000)
+    for step in 1..20 {
+        let t = 1000 + step * 5000
+        let s = compute_decay_score(base_rec, t, 10_000)
+        assert s >= 0.0
+        assert s <= prev_score
+        prev_score = s
+    }
+
+    let accessed_rec = base_rec.clone()
+    accessed_rec.access_count = 5
+    assert compute_decay_score(accessed_rec, 5000, 10_000) > compute_decay_score(base_rec, 5000, 10_000)
+
+    // Determinism across two independent runs with identical fixed/test clock schedules
+    let root_a = provide {
+        Storage.Memory,
+        DecayPolicy.Exponential(60_000),
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let eng = MemoryEngine.new()?
+        let _ = eng.observe(WriteInput { content: "deploy checklist verified", scope: Scope { project: "p1" } })?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let _ = eng.observe(WriteInput { content: "deploy checklist verified", scope: Scope { project: "p1" } })?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let c = eng.consolidate(Scope { project: "p1" })?
+        assert c.promoted_ids.len() == 1
+        assert c.deduplicated_ids.len() == 1
+        c.merkle_root
+    }
+
+    let root_b = provide {
+        Storage.Memory,
+        DecayPolicy.Exponential(60_000),
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let eng = MemoryEngine.new()?
+        let _ = eng.observe(WriteInput { content: "deploy checklist verified", scope: Scope { project: "p1" } })?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let _ = eng.observe(WriteInput { content: "deploy checklist verified", scope: Scope { project: "p1" } })?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let c = eng.consolidate(Scope { project: "p1" })?
+        assert c.promoted_ids.len() == 1
+        assert c.deduplicated_ids.len() == 1
+        c.merkle_root
+    }
+
+    assert root_a == root_b
+}
+
+test "BM25 ranking sanity, fuzzy, graph expansion, cosine, and token budget" {
+    // 1. BM25 sanity
+    let docs: Vec<str> = [
+        "the quick brown fox jumps over the lazy dog",
+        "blood brain barrier implements temporal memory with blake3 merkle trees",
+        "memory allocation and garbage collection in systems languages",
+    ]
+    let scores = bm25_scores("blake3 merkle temporal memory", docs)
+    assert scores[1] > scores[2]
+    assert scores[2] > scores[0]
+    assert scores[0] == 0.0
+
+    // 2. Hybrid retrieval with graph expansion, cosine vectors, and token budget
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.Fake2D,
+        std.sys.Clock.Fixed,
+    } {
+        let eng = MemoryEngine.new()?
+
+        // Graph: Alice -> works_on -> BloodCompiler; BloodCompiler -> written_in -> Blood
+        let _ = eng.remember(WriteInput {
+            content: "Alice works on BloodCompiler",
+            subject: "Alice",
+            predicate: "works_on",
+            object: "BloodCompiler",
+            embedding: [1.0, 0.0],
+        })?
+        let _ = eng.remember(WriteInput {
+            content: "BloodCompiler is written in Blood with linear types",
+            subject: "BloodCompiler",
+            predicate: "written_in",
+            object: "Blood",
+            embedding: [0.9, 0.1],
+        })?
+        let _ = eng.remember(WriteInput {
+            content: "Unrelated banana smoothie recipe with strawberries and milk",
+            subject: "Smoothie",
+            predicate: "has",
+            object: "Banana",
+            embedding: [0.0, 1.0],
+        })?
+
+        // Query mentioning Alice expands 1-hop to BloodCompiler
+        let res = eng.recall(RecallQuery {
+            query: "Alice",
+            query_vector: [1.0, 0.0],
+            limit: 5,
+            expand_graph: true,
+        })?
+        assert res.hits.len() >= 2
+        assert res.hits[0].record.subject == "Alice"
+        assert res.hits[0].provenance.scores.graph > 0.0
+        assert res.hits[0].provenance.scores.cosine > 0.9
+
+        // Token budget packing (~4 chars/token)
+        let budgeted = eng.recall(RecallQuery {
+            query: "Alice BloodCompiler",
+            token_budget: 10,
+            limit: 10,
+        })?
+        assert budgeted.tokens_used <= 10
+        assert budgeted.truncated
+        assert budgeted.hits.len() == 1
+    }
+}
+
+test "JSON-RPC errors, notifications, scopes, and export/import" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Fixed,
+    } {
+        let eng = MemoryEngine.new()?
+
+        // Parse error (-32700)
+        let parse_err = handle_jsonrpc_payload(mut eng, "{bad json") ?? ""
+        assert parse_err.contains("-32700")
+
+        // Method not found (-32601)
+        let mnf = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","id":1,"method":"no.such.method"}"#) ?? ""
+        assert mnf.contains("-32601")
+
+        // Invalid request (-32600): params must be object or array per JSON-RPC 2.0
+        let inv_req = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","id":2,"method":"memory.forget","params":"not_an_object"}"#) ?? ""
+        assert inv_req.contains("-32600")
+
+        // Invalid params (-32602): missing required 'id' field
+        let inv = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","id":2,"method":"memory.forget","params":{}}"#) ?? ""
+        assert inv.contains("-32602")
+
+        // Notification returns None
+        let notif = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert notif.is_none()
+
+        // Scoped writes and export/import
+        let _ = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","id":3,"method":"memory.observe","params":{"content":"secret alpha","scope":{"agent":"a1","project":"p1"}}}"#)
+        let _ = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","id":4,"method":"memory.observe","params":{"content":"secret beta","scope":{"agent":"a2","project":"p2"}}}"#)
+
+        let rec_a1 = eng.recall(RecallQuery { query: "secret", scope: Scope { agent: "a1" } })?
+        assert rec_a1.hits.len() == 1
+        assert rec_a1.hits[0].record.content == "secret alpha"
+
+        let exported = eng.export_records(Scope.empty())?
+        assert exported.records.len() == 2
+        let reimp = eng.import_records(exported)?
+        assert reimp.imported == 0
+        assert reimp.skipped == 2
+    }
+}
+
+test "MCP legacy initialize handshake, stateless _meta, and server-memory shim" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Fixed,
+    } {
+        let eng = MemoryEngine.new()?
+
+        // 1. Stateless tools/list with params._meta (NO prior initialize!)
+        let tl = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{"_meta":{"protocolVersion":"2025-06-18"}}}"#,
+        ) ?? ""
+        assert tl.contains("bbb_observe")
+        assert tl.contains("create_entities")
+        assert tl.contains("read_graph")
+        assert tl.contains("open_nodes")
+
+        // 2. Legacy initialize handshake
+        let init = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+        ) ?? ""
+        assert init.contains("2025-06-18")
+        assert init.contains("blood-brain-barrier")
+        assert init.contains("tools")
+
+        // 3. Ping
+        let ping = handle_jsonrpc_payload(mut eng, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#) ?? ""
+        assert ping.contains(r#""result":{}"#)
+
+        // 4. @modelcontextprotocol/server-memory shim tools
+        let ce = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"client":"stateless"},"name":"create_entities","arguments":{"entities":[{"name":"Ada","entityType":"Person","observations":["First programmer"]},{"name":"Engine","entityType":"Machine","observations":["Analytical Engine"]}]}}}"#,
+        ) ?? ""
+        assert ce.contains("Ada")
+
+        let cr = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_relations","arguments":{"relations":[{"from":"Ada","to":"Engine","relationType":"programmed"}]}}}"#,
+        ) ?? ""
+        assert cr.contains("programmed")
+
+        let ao = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"add_observations","arguments":{"observations":[{"entityName":"Ada","contents":["Wrote Note G"]}]}}}"#,
+        ) ?? ""
+        assert ao.contains("Wrote Note G")
+
+        let rg = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read_graph","arguments":{}}}"#,
+        ) ?? ""
+        assert rg.contains("Ada")
+        assert rg.contains("Wrote Note G")
+        assert rg.contains("programmed")
+
+        let sn = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_nodes","arguments":{"query":"Note G"}}}"#,
+        ) ?? ""
+        assert sn.contains("Ada")
+
+        let on = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"open_nodes","arguments":{"names":["Ada","Engine"]}}}"#,
+        ) ?? ""
+        assert on.contains("programmed")
+
+        // Delete observations, relations, entities
+        let dobs = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"delete_observations","arguments":{"deletions":[{"entityName":"Ada","observations":["Wrote Note G"]}]}}}"#,
+        ) ?? ""
+        assert dobs.contains("deleted")
+
+        let drel = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"delete_relations","arguments":{"relations":[{"from":"Ada","to":"Engine","relationType":"programmed"}]}}}"#,
+        ) ?? ""
+        assert drel.contains("deleted")
+
+        let dent = handle_jsonrpc_payload(
+            mut eng,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"delete_entities","arguments":{"entityNames":["Engine"]}}}"#,
+        ) ?? ""
+        assert dent.contains("deleted")
+
+        let rg2 = shim_read_graph(eng)?
+        assert rg2.entities.len() == 1
+        assert rg2.entities[0].name == "Ada"
+        assert rg2.relations.is_empty()
+    }
+}
+
+test "KV WAL persistence and recovery across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbb-kv-reopen-")?
+        let dir = tmp.path()
+        defer {
+            let _ok = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        let saved_id = ""
+        let saved_root = ""
+
+        // Session 1: write, supersede, flush, close
+        provide {
+            Storage.Kv(dir),
+            DecayPolicy.Standard,
+            WritePolicy.Standard,
+            Ranker.Hybrid,
+            Embedder.None,
+            std.sys.Clock.Test,
+        } {
+            std.sys.Clock.Test.advance(std.time.millis(5000))
+            let eng = MemoryEngine.new()?
+            let w1 = eng.remember(WriteInput {
+                content: "Database engine is kv WAL",
+                subject: "Storage",
+                predicate: "engine",
+                object: "kv WAL",
+            })?
+            saved_id = w1.id
+            saved_root = w1.merkle_root
+            Storage.flush()?
+        }
+
+        // Session 2: reopen same directory and verify full recovery
+        provide {
+            Storage.Kv(dir),
+            DecayPolicy.Standard,
+            WritePolicy.Standard,
+            Ranker.Hybrid,
+            Embedder.None,
+            std.sys.Clock.Test,
+        } {
+            std.sys.Clock.Test.advance(std.time.millis(6000))
+            let eng = MemoryEngine.new()?
+            let st = eng.stats()?
+            assert st.semantic_count == 1
+            assert st.graph_nodes == 2
+            assert st.graph_edges == 1
+            assert st.merkle_root == saved_root
+
+            let rec = eng.recall(RecallQuery { query: "kv WAL" })?
+            assert rec.hits.len() == 1
+            assert rec.hits[0].record.id == saved_id
+        }
+    }
+}
+
+test "HTTP router dispatch for /health, /mcp, and /v1/* REST endpoints" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Fixed,
+    } {
+        let eng = MemoryEngine.new()?
+        let r_health = dispatch_http_request(mut eng, http.Method.Get, "/health", "")
+        assert r_health.status == 200u16
+
+        let r_obs = dispatch_http_request(
+            mut eng,
+            http.Method.Post,
+            "/v1/observe",
+            r#"{"content":"http rest observation","scope":{"project":"web"}}"#,
+        )
+        assert r_obs.status == 200u16
+
+        let r_mcp = dispatch_http_request(
+            mut eng,
+            http.Method.Post,
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"bbb.stats"}"#,
+        )
+        assert r_mcp.status == 200u16
+
+        let r_notif = dispatch_http_request(
+            mut eng,
+            http.Method.Post,
+            "/mcp",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        assert r_notif.status == 202u16
+
+        let r_404 = dispatch_http_request(mut eng, http.Method.Get, "/nope", "")
+        assert r_404.status == 404u16
+    }
+}
+
+test "temporal backdated valid_from, out-of-order writes, and consolidation closures" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        let day_ms: u64 = 86_400_000
+        let t0: u64 = 1_700_000_000_000
+        // Wall-clock is 30 days after T0 (both facts are backdated)
+        std.sys.Clock.Test.advance(std.time.millis((t0 + 30 * day_ms).to_i64()))
+        let eng = MemoryEngine.new()?
+
+        // 1. Backdated valid_from repro: Melbourne at T0, Geelong at T0+10d
+        let mel = eng.remember(WriteInput {
+            content: "Caroline lives_in Melbourne",
+            subject: "Caroline",
+            predicate: "lives_in",
+            object: "Melbourne",
+            scope: Scope { user: "caroline" },
+            valid_from: .Some(t0),
+        })?
+        let gee = eng.remember(WriteInput {
+            content: "Caroline lives_in Geelong",
+            subject: "Caroline",
+            predicate: "lives_in",
+            object: "Geelong",
+            scope: Scope { user: "caroline" },
+            valid_from: .Some(t0 + 10 * day_ms),
+        })?
+        assert gee.superseded_ids.contains(mel.id)
+
+        // as_of before T0 -> nothing
+        let before = eng.recall(RecallQuery {
+            query: "Caroline lives_in",
+            scope: Scope { user: "caroline" },
+            as_of: .Some(t0 - 1),
+        })?
+        assert before.hits.is_empty()
+
+        // as_of between T0 and T0+10d -> ONLY Melbourne
+        let between = eng.recall(RecallQuery {
+            query: "Caroline lives_in",
+            scope: Scope { user: "caroline" },
+            as_of: .Some(t0 + 5 * day_ms),
+        })?
+        assert between.hits.len() == 1
+        assert between.hits[0].record.object == "Melbourne"
+
+        // as_of at T0+11d -> ONLY Geelong (not both!)
+        let after = eng.recall(RecallQuery {
+            query: "Caroline lives_in",
+            scope: Scope { user: "caroline" },
+            as_of: .Some(t0 + 11 * day_ms),
+        })?
+        assert after.hits.len() == 1
+        assert after.hits[0].record.object == "Geelong"
+
+        // 2. Out-of-order arrival: newer fact arrives first, older fact arrives second, middle arrives third
+        let s_ooo = Scope { user: "bob" }
+        let bob_new = eng.remember(WriteInput {
+            content: "Bob lives_in Geelong",
+            subject: "Bob",
+            predicate: "lives_in",
+            object: "Geelong",
+            scope: s_ooo.clone(),
+            valid_from: .Some(t0 + 10 * day_ms),
+        })?
+        let bob_old = eng.remember(WriteInput {
+            content: "Bob lives_in Melbourne",
+            subject: "Bob",
+            predicate: "lives_in",
+            object: "Melbourne",
+            scope: s_ooo.clone(),
+            valid_from: .Some(t0),
+        })?
+        // Older arrival must NOT supersede the newer active fact
+        assert bob_old.superseded_ids.is_empty()
+
+        // Verify stored records: Melbourne is already closed at T0+10d, superseded by Geelong; Geelong stays active
+        let h_ooo = eng.history("Bob", s_ooo)?
+        assert h_ooo.count == 2
+        for i in 0..h_ooo.records.len() {
+            let r = h_ooo.records[i]
+            if r.id == bob_old.id {
+                assert r.valid_to == .Some(t0 + 10 * day_ms)
+                assert r.superseded_by == .Some(bob_new.id.clone())
+            } else if r.id == bob_new.id {
+                assert r.valid_to.is_none()
+            }
+        }
+
+        // Insert a middle fact at T0+5d: tightens Melbourne to [T0, T0+5d) and closes Bendigo at T0+10d
+        let _bob_mid = eng.remember(WriteInput {
+            content: "Bob lives_in Bendigo",
+            subject: "Bob",
+            predicate: "lives_in",
+            object: "Bendigo",
+            scope: s_ooo.clone(),
+            valid_from: .Some(t0 + 5 * day_ms),
+        })?
+
+        let q1 = eng.recall(RecallQuery { query: "Bob lives_in", scope: s_ooo.clone(), as_of: .Some(t0 + 2 * day_ms) })?
+        assert q1.hits.len() == 1
+        assert q1.hits[0].record.object == "Melbourne"
+
+        let q2 = eng.recall(RecallQuery { query: "Bob lives_in", scope: s_ooo.clone(), as_of: .Some(t0 + 7 * day_ms) })?
+        assert q2.hits.len() == 1
+        assert q2.hits[0].record.object == "Bendigo"
+
+        let q3 = eng.recall(RecallQuery { query: "Bob lives_in", scope: s_ooo.clone(), as_of: .Some(t0 + 12 * day_ms) })?
+        assert q3.hits.len() == 1
+        assert q3.hits[0].record.object == "Geelong"
+
+        // 3. Explicit supersede with backdated valid_from earlier than old.valid_from clamps valid_to >= old.valid_from
+        let s_exp = Scope { user: "claire" }
+        let c1 = eng.remember(WriteInput {
+            content: "Claire role is Engineer",
+            subject: "Claire",
+            predicate: "role",
+            object: "Engineer",
+            scope: s_exp.clone(),
+            valid_from: .Some(t0 + 10 * day_ms),
+        })?
+        let c2 = eng.supersede(c1.id, WriteInput {
+            content: "Claire role is Principal",
+            object: "Principal",
+            scope: s_exp.clone(),
+            valid_from: .Some(t0 + 5 * day_ms),
+        })?
+        assert c2.superseded_ids.contains(c1.id)
+        let h_exp = eng.history("Claire", s_exp)?
+        for i in 0..h_exp.records.len() {
+            if h_exp.records[i].id == c1.id {
+                assert h_exp.records[i].valid_to == .Some(t0 + 10 * day_ms)
+            }
+        }
+
+        // 4. Consolidation closes episodic copies cleanly without overlapping the promoted semantic record
+        let s_cons = Scope { project: "cons_temporal" }
+        let _e1 = eng.observe(WriteInput {
+            content: "release gate passed",
+            scope: s_cons.clone(),
+            valid_from: .Some(t0),
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let _e2 = eng.observe(WriteInput {
+            content: "release gate passed",
+            scope: s_cons.clone(),
+            valid_from: .Some(t0),
+        })?
+        let cons = eng.consolidate(s_cons)?
+        assert cons.promoted_ids.len() == 1
+        let rec_mid = eng.recall(RecallQuery {
+            query: "release gate passed",
+            scope: s_cons.clone(),
+            as_of: .Some(t0 + 5 * day_ms),
+        })?
+        assert rec_mid.hits.len() == 1
+        assert rec_mid.hits[0].record.tier == Tier.Semantic
+    }
+}
+
+test "property: temporal exclusivity and monotonic history" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+    } {
+        let eng = MemoryEngine.new()?
+        let scope = Scope { user: "prop_user", project: "prop_proj" }
+        let cities: Vec<str> = ["Melbourne", "Geelong", "Sydney", "Brisbane", "Perth"]
+
+        let n_ops = random.uint_span(4, 12)
+        let prev_hist_count: u64 = 0
+        let seen_ids: Vec<str> = []
+        let probe_times: Vec<u64> = []
+
+        for step in 0..n_ops {
+            let vf = random.uint_span(1_000, 20_000)
+            let city_idx = random.pick(cities.len())
+            let city = cities[city_idx].clone()
+
+            let res = eng.remember(WriteInput {
+                content: "Alice lives_in ${city} step ${std.text.show(step)}",
+                subject: "Alice",
+                predicate: "lives_in",
+                object: city,
+                scope: scope.clone(),
+                valid_from: .Some(vf),
+            })?
+
+            if !seen_ids.contains(res.id) {
+                seen_ids.push(res.id.clone())
+            }
+            probe_times.push(vf)
+            if vf > 0 {
+                probe_times.push(vf - 1)
+            }
+            probe_times.push(vf + 1)
+
+            // Invariant 1: history count is strictly non-decreasing (superseding never deletes history)
+            let hist = eng.history("Alice", scope)?
+            assert hist.count >= prev_hist_count
+            prev_hist_count = hist.count
+
+            // Every previously written ID remains present in history, and valid_to >= valid_from
+            for si in 0..seen_ids.len() {
+                let found = false
+                for hi in 0..hist.records.len() {
+                    let r = hist.records[hi]
+                    if r.valid_to is .Some(vt) {
+                        assert vt >= r.valid_from
+                    }
+                    if r.id == seen_ids[si] {
+                        found = true
+                    }
+                }
+                assert found
+            }
+
+            // Invariant 2: at any as_of, at most one distinct conflicting object is active
+            for pi in 0..probe_times.len() {
+                let t = probe_times[pi]
+                let active_obj: Option<str> = .None
+                for hi in 0..hist.records.len() {
+                    let r = hist.records[hi]
+                    if r.is_valid_at(t) {
+                        match active_obj {
+                            .None => active_obj = .Some(r.object.clone()),
+                            .Some(existing_obj) => assert existing_obj == r.object,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "property: decay score monotonicity and bounds" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let base_t = random.uint_span(1_000, 1_000_000)
+    let dt1 = random.uint_span(0, 500_000)
+    let dt2 = random.uint_span(0, 500_000)
+    let t1 = base_t + dt1
+    let t2 = t1 + dt2
+    let hl = random.uint_span(1_000, 10_000_000)
+    let acc_lo = random.uint_span(0, 50)
+    let acc_hi = acc_lo + random.uint_span(0, 50)
+    let conf_lo_i = random.uint_span(0, 100)
+    let conf_hi_i = random.uint_span(conf_lo_i, 100)
+    let conf_lo = conf_lo_i.to_f64() / 100.0
+    let conf_hi = conf_hi_i.to_f64() / 100.0
+    let tier_idx = random.pick(4)
+    let tier = if tier_idx == 0 {
+        Tier.Working
+    } else if tier_idx == 1 {
+        Tier.Episodic
+    } else if tier_idx == 2 {
+        Tier.Semantic
+    } else {
+        Tier.Procedural
+    }
+
+    let rec = MemoryRecord {
+        id: "prop_decay",
+        tier,
+        scope: Scope.empty(),
+        content: "property decay test",
+        confidence: conf_lo,
+        observed_at: base_t,
+        valid_from: base_t,
+        last_accessed: base_t,
+        access_count: acc_lo,
+    }
+
+    let s1 = compute_decay_score(rec, t1, hl)
+    let s2 = compute_decay_score(rec, t2, hl)
+    assert s1 >= 0.0
+    assert s2 >= 0.0
+    assert s2 <= s1
+
+    let rec_more_access = rec.clone()
+    rec_more_access.access_count = acc_hi
+    assert compute_decay_score(rec_more_access, t1, hl) >= s1
+
+    let rec_more_conf = rec.clone()
+    rec_more_conf.confidence = conf_hi
+    assert compute_decay_score(rec_more_conf, t1, hl) >= s1
+}
+
+priv fn release_engine_mutex(move s: std.sync.Shared<std.sync.Mutex<MemoryEngine>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn worker_write_a(s: std.sync.Shared<std.sync.Mutex<MemoryEngine>>, sc: Scope) -> Result<(), BbbError>
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+{
+    std.sync.Shared.with_mutex(s, |mut e: MemoryEngine| -> Result<(), BbbError> {
+        let _ = try { e.observe(WriteInput { content: "shared episodic signal", scope: sc.clone() })? } catch { err => return .Err(err) }
+        let _ = try { e.remember(WriteInput { content: "Service uses WAL", subject: "Service", predicate: "uses", object: "WAL", scope: sc.clone() })? } catch { err => return .Err(err) }
+        .Ok(())
+    })
+}
+
+priv fn worker_write_b(s: std.sync.Shared<std.sync.Mutex<MemoryEngine>>, sc: Scope) -> Result<(), BbbError>
+    needs { Storage, WritePolicy, Embedder, std.sys.Clock }
+{
+    std.sync.Shared.with_mutex(s, |mut e: MemoryEngine| -> Result<(), BbbError> {
+        let _ = try { e.observe(WriteInput { content: "shared episodic signal", scope: sc.clone() })? } catch { err => return .Err(err) }
+        let _ = try { e.remember(WriteInput { content: "Cache uses LRU", subject: "Cache", predicate: "uses", object: "LRU", scope: sc.clone() })? } catch { err => return .Err(err) }
+        .Ok(())
+    })
+}
+
+priv fn worker_consolidate_and_recall(s: std.sync.Shared<std.sync.Mutex<MemoryEngine>>, sc: Scope) -> Result<u64, BbbError>
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock }
+{
+    std.sync.Shared.with_mutex(s, |mut e: MemoryEngine| -> Result<u64, BbbError> {
+        let c = try { e.consolidate(sc.clone())? } catch { err => return .Err(err) }
+        let rec = try { e.recall(RecallQuery { query: "shared episodic signal", scope: sc.clone() })? } catch { err => return .Err(err) }
+        if rec.hits.is_empty() {
+            return .Err(BbbError.NotFound("expected promoted hit"))
+        }
+        .Ok(c.promoted_ids.len())
+    })
+}
+
+priv fn run_deterministic_concurrent_workload() -> (u64, u64, str)
+    needs { std.tasks.Tasks, Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock }
+    fails { BbbError }
+{
+    let eng = MemoryEngine.new()?
+    let shared_eng = std.sync.Shared.new_mutex<MemoryEngine>(move eng)
+    defer release_engine_mutex(move shared_eng)
+
+    let scope = Scope { project: "det_conc" }
+
+    scope {
+        let t1 = fork {
+            let s = shared_eng.share()
+            defer release_engine_mutex(move s)
+            worker_write_a(s, scope.clone())
+        }
+        let t2 = fork {
+            let s = shared_eng.share()
+            defer release_engine_mutex(move s)
+            let _ = try { std.tasks.sleep(std.time.millis(10))?; true } catch { std.tasks.Cancelled { .. } => false }
+            worker_write_b(s, scope.clone())
+        }
+        let t3 = fork {
+            let s = shared_eng.share()
+            defer release_engine_mutex(move s)
+            let _ = try { std.tasks.sleep(std.time.millis(25))?; true } catch { std.tasks.Cancelled { .. } => false }
+            worker_consolidate_and_recall(s, scope.clone())
+        }
+
+        let res1 = std.tasks.Task.join_ok(move t1)
+        let res2 = std.tasks.Task.join_ok(move t2)
+        let res3 = std.tasks.Task.join_ok(move t3)
+        match res1 {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+        match res2 {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+        match res3 {
+            .Ok(promoted) => {
+                if promoted != 1 {
+                    fail BbbError.InvalidInput("expected exactly 1 promoted record")
+                }
+            }
+            .Err(e) => fail e,
+        }
+    }
+
+    let final_stats = std.sync.Shared.with_mutex(shared_eng, |mut e: MemoryEngine| -> Result<StatsResult, BbbError> {
+        let st = try { e.stats()? } catch { err => return .Err(err) }
+        .Ok(move st)
+    })
+    match final_stats {
+        .Ok(st) => (st.total_records, st.active_records, st.merkle_root),
+        .Err(e) => fail e,
+    }
+}
+
+test "deterministic concurrency under Tasks.Deterministic and SimClock" {
+    let run_a = provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+    } {
+        let t_start = now_ms()
+        let r = run_deterministic_concurrent_workload()?
+        let t_end = now_ms()
+        (r.0, r.1, r.2, t_start, t_end)
+    }
+
+    let run_b = provide {
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+    } {
+        let t_start = now_ms()
+        let r = run_deterministic_concurrent_workload()?
+        let t_end = now_ms()
+        (r.0, r.1, r.2, t_start, t_end)
+    }
+
+    // SimClock advances deterministically by 25ms per workload (0->25, then 25->50)
+    assert run_a.3 == 0
+    assert run_a.4 == 25
+    assert run_b.3 == 25
+    assert run_b.4 == 50
+
+    // Both concurrent runs produce identical record/active counts and deterministic Merkle roots
+    assert run_a.0 == 5
+    assert run_a.1 == 3
+    assert run_b.0 == 5
+    assert run_b.1 == 3
+    assert run_a.2 == "d79455f3f7125baf6a8de792e007d46a2555116a3ffe88445ca2bc351ccdc4b6"
+    assert run_b.2 == "4040ff366986dcfa93d0503e78931a849ea4d026ece6604c3cc437c4ed7b056e"
+}
+
+priv fn unix_test_server(sock_path: str, ready: std.sync.Channel<u64>)
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Net, std.os.Libc }
+{
+    std.os.unlink_quiet(sock_path)
+    let l_opt: Option<std.os.Fd> = try { .Some(std.os.unix_listen(sock_path, 8i32)?) } catch { std.os.Errno { .. } => .None }
+    match l_opt {
+        .Some(listener) => {
+            defer {
+                std.os.close_quiet(move listener)
+                std.os.unlink_quiet(sock_path)
+            }
+            let _ = ready.try_send(1u64)
+            let c_opt: Option<std.os.Fd> = try { .Some(std.os.unix_accept(listener)?) } catch { std.os.Errno { .. } => .None }
+            match c_opt {
+                .Some(conn) => {
+                    let e_opt: Option<MemoryEngine> = try { .Some(MemoryEngine.new()?) } catch { BbbError.Storage(_) | BbbError.NotFound(_) | BbbError.InvalidInput(_) | BbbError.Codec(_) => .None }
+                    match e_opt {
+                        .Some(eng) => handle_unix_conn(mut eng, move conn),
+                        .None => std.os.close_quiet(move conn),
+                    }
+                }
+                .None => (),
+            }
+        }
+        .None => {
+            let _ = ready.try_send(0u64)
+        }
+    }
+}
+
+priv fn unix_test_client(sock_path: str) -> (str, str)
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let client_fd = std.os.unix_connect(sock_path)?
+    defer std.os.close_quiet(move client_fd)
+
+    // 1. Send a write request and read 1 newline-delimited response
+    let req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"memory.remember\",\"params\":{\"content\":\"Unix socket works\",\"subject\":\"Transport\",\"predicate\":\"supports\",\"object\":\"unix\"}}\n"
+    std.os.write_all(client_fd, std.bytes.of_str(req1))?
+    let rx1 = std.bytes.Bytes.with_capacity(4096)
+    let _ = std.sys.Net.recv(client_fd, mut rx1)?
+    let line1 = rx1.to_str() ?? ""
+
+    // 2. Send a notification (no reply) followed by bbb.stats (id:2)
+    let req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"bbb.stats\"}\n"
+    std.os.write_all(client_fd, std.bytes.of_str(req2))?
+    let rx2 = std.bytes.Bytes.with_capacity(4096)
+    let _ = std.sys.Net.recv(client_fd, mut rx2)?
+    let line2 = rx2.to_str() ?? ""
+
+    (move line1, move line2)
+}
+
+test "unix socket newline-delimited JSON-RPC transport" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bbb-unix-test-")?
+        defer {
+            let _ok = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        let sock_path = tmp.join("bbb.sock")?
+
+        provide {
+            Storage.Memory,
+            DecayPolicy.Standard,
+            WritePolicy.Standard,
+            Ranker.Hybrid,
+            Embedder.None,
+            std.sys.Clock.Fixed,
+        } {
+            let ready = std.sync.Channel.new<u64>(1)
+            defer std.sync.Channel.release(move ready)
+
+            scope {
+                let srv = fork {
+                    unix_test_server(sock_path.clone(), ready)
+                }
+
+                let ok_listen = try { ready.recv()? } catch { std.sync.ChannelClosed { .. } => 0u64 }
+                let replies: Option<(str, str)> = if ok_listen == 1u64 {
+                    try { .Some(unix_test_client(sock_path)?) } catch { std.os.Errno { .. } | std.sys.IoError { .. } => .None }
+                } else {
+                    .None
+                }
+
+                std.tasks.Task.join_ok(move srv)
+
+                assert ok_listen == 1u64
+                assert replies.is_some()
+                if replies is .Some(pair) {
+                    assert pair.0.contains("\"id\":1")
+                    assert pair.0.contains("\"tier\":\"semantic\"")
+                    assert pair.1.contains("\"id\":2")
+                    assert pair.1.contains("\"semantic_count\":1")
+                }
+            }
+        }
+    }
+}
+
+test "regression: recall ranking is identical before and after unrelated recalls" {
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.advance(std.time.millis(100_000))
+        let eng = MemoryEngine.new()?
+        let sc = Scope { session: "conv-26" }
+
+        let _ = eng.observe(WriteInput {
+            content: "Caroline: Hey Melanie, how was your weekend?",
+            scope: sc.clone(),
+            source: "session_1",
+            tags: ["D1:1"],
+            valid_from: .Some(1_000),
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = eng.observe(WriteInput {
+            content: "Melanie: Wow, looks awesome! Did you join in?",
+            scope: sc.clone(),
+            source: "session_1",
+            tags: ["D1:2"],
+            valid_from: .Some(2_000),
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = eng.observe(WriteInput {
+            content: "Caroline: Yes, we went hiking in the mountains and took photos.",
+            scope: sc.clone(),
+            source: "session_1",
+            tags: ["D1:3"],
+            valid_from: .Some(3_000),
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = eng.observe(WriteInput {
+            content: "Caroline: That sounds great! What did you do on Saturday morning?",
+            scope: sc.clone(),
+            source: "session_2",
+            tags: ["D2:1"],
+            valid_from: .Some(10_000),
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = eng.observe(WriteInput {
+            content: "Melanie: I ran a charity race last Saturday to support local shelters!",
+            scope: sc.clone(),
+            source: "session_2",
+            tags: ["D2:2"],
+            valid_from: .Some(11_000),
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = eng.observe(WriteInput {
+            content: "Melanie: Also I picked up two new books about pottery.",
+            scope: sc.clone(),
+            source: "session_3",
+            tags: ["D3:1"],
+            valid_from: .Some(20_000),
+        })?
+
+        // 1. Fresh-store ranking for the target query
+        let before = eng.recall(RecallQuery {
+            query: "When did Melanie run a charity race?",
+            scope: sc.clone(),
+            limit: 10,
+        })?
+        assert before.hits.len() >= 2
+        assert before.hits[0].record.tags[0] == "D2:2"
+        assert before.hits[0].record.access_count == 0
+
+        let before_ids: Vec<str> = []
+        for i in 0..before.hits.len() {
+            before_ids.push(before.hits[i].record.id.clone())
+        }
+
+        // 2. Run 5 unrelated recalls (with clock advances)
+        let unrelated: Vec<str> = [
+            "Wow looks awesome join in",
+            "hiking mountains photos",
+            "new books pottery",
+            "weekend Melanie",
+            "awesome join hiking",
+        ]
+        for ui in 0..unrelated.len() {
+            std.sys.Clock.Test.advance(std.time.millis(60_000))
+            let _ = eng.recall(RecallQuery {
+                query: unrelated[ui].clone(),
+                scope: sc.clone(),
+                limit: 10,
+            })?
+        }
+
+        // 3. Re-run target query: ranking must be identical
+        let after = eng.recall(RecallQuery {
+            query: "When did Melanie run a charity race?",
+            scope: sc.clone(),
+            limit: 10,
+        })?
+        assert after.hits.len() == before_ids.len()
+        for i in 0..before_ids.len() {
+            assert after.hits[i].record.id == before_ids[i]
+            assert after.hits[i].record.access_count == 0
+        }
+
+        // 4. Even when reinforce: true is explicitly used on unrelated queries, relevance still dominates
+        for ui in 0..unrelated.len() {
+            std.sys.Clock.Test.advance(std.time.millis(60_000))
+            let _ = eng.recall(RecallQuery {
+                query: unrelated[ui].clone(),
+                scope: sc.clone(),
+                limit: 10,
+                reinforce: true,
+            })?
+        }
+        let after_reinforced = eng.recall(RecallQuery {
+            query: "When did Melanie run a charity race?",
+            scope: sc.clone(),
+            limit: 10,
+        })?
+        assert after_reinforced.hits.len() >= 2
+        assert after_reinforced.hits[0].record.tags[0] == "D2:2"
+    }
+}
+
+test "lexical stopwords, raw-term fallback, light stemming, and neighbor expansion" {
+    // 1. Stopwords filtered, raw-term fallback when all query terms are stopwords
+    let sw_docs: Vec<str> = [
+        "to be or not to be that is the question",
+        "completely unrelated banana smoothie",
+    ]
+    let fb_scores = bm25_scores("to be or not to be", sw_docs)
+    assert fb_scores[0] > 0.0
+    assert fb_scores[1] == 0.0
+
+    // 2. Light stemming matches plurals and verb inflections
+    let stem_docs: Vec<str> = [
+        "she enjoys painting and running charity races",
+        "he collects vintage stamps",
+    ]
+    let stem_scores = bm25_scores("paint run race", stem_docs)
+    assert stem_scores[0] > 0.0
+    assert stem_scores[1] == 0.0
+
+    // 3. Neighbor expansion brings in adjacent turn in same (scope, source) with discount
+    provide {
+        Storage.Memory,
+        DecayPolicy.Standard,
+        WritePolicy.Standard,
+        Ranker.Hybrid,
+        Embedder.None,
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let eng = MemoryEngine.new()?
+        let sc = Scope { session: "nbr-test" }
+        let _ = eng.observe(WriteInput {
+            content: "Context turn right before the answer: May 7, 2023",
+            scope: sc.clone(),
+            source: "sess_a",
+            tags: ["T1"],
+            valid_from: .Some(100),
+        })?
+        let _ = eng.observe(WriteInput {
+            content: "Primary hit mentioning marathon finish line",
+            scope: sc.clone(),
+            source: "sess_a",
+            tags: ["T2"],
+            valid_from: .Some(200),
+        })?
+        let _ = eng.observe(WriteInput {
+            content: "Unrelated turn in another session",
+            scope: sc.clone(),
+            source: "sess_b",
+            tags: ["T3"],
+            valid_from: .Some(300),
+        })?
+
+        let without_nbr = eng.recall(RecallQuery {
+            query: "marathon finish",
+            scope: sc.clone(),
+            limit: 5,
+            expand_neighbors: false,
+        })?
+        assert without_nbr.hits.len() == 1
+        assert without_nbr.hits[0].record.tags[0] == "T2"
+
+        let with_nbr = eng.recall(RecallQuery {
+            query: "marathon finish",
+            scope: sc.clone(),
+            limit: 5,
+            expand_neighbors: true,
+        })?
+        assert with_nbr.hits.len() == 2
+        assert with_nbr.hits[0].record.tags[0] == "T2"
+        assert with_nbr.hits[1].record.tags[0] == "T1"
+        assert with_nbr.hits[0].score > with_nbr.hits[1].score
+    }
+}

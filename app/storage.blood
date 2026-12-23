@@ -1,0 +1,235 @@
+namespace bbb
+
+priv struct MemStoreState {
+    pub data: Map<str, str>
+    pub seq: u64
+}
+
+priv fn mem_store_empty() -> MemStoreState {
+    MemStoreState { data: Map.new<str, str>(), seq: 0 }
+}
+
+priv fn release_mem_store(move s: std.sync.Shared<std.sync.Mutex<MemStoreState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// In-memory storage layer for fast deterministic tests.
+pub layer Storage.Memory: Storage {
+    let state: std.sync.Shared<std.sync.Mutex<MemStoreState>> =
+        std.sync.Shared.new_mutex<MemStoreState>(mem_store_empty())
+    defer release_mem_store(move state)
+
+    fn get_raw(key: str) -> Option<str> fails { BbbError } {
+        std.sync.Shared.with_mutex(state, |mut st: MemStoreState| -> Option<str> {
+            st.data.lookup(key)
+        })
+    }
+
+    fn put_raw(key: str, val: str) fails { BbbError } {
+        std.sync.Shared.with_mutex(state, |mut st: MemStoreState| -> () {
+            st.data.insert(key.clone(), val.clone())
+            st.seq += 1
+        })
+    }
+
+    fn delete_raw(key: str) fails { BbbError } {
+        std.sync.Shared.with_mutex(state, |mut st: MemStoreState| -> () {
+            let _ = st.data.remove(key)
+            st.seq += 1
+        })
+    }
+
+    fn scan_prefix_raw(prefix: str) -> Vec<KvPair> fails { BbbError } {
+        std.sync.Shared.with_mutex(state, |mut st: MemStoreState| -> Vec<KvPair> {
+            let out: Vec<KvPair> = []
+            let keys = st.data.keys_view()
+            for i in 0..keys.len {
+                let k = keys[i].clone()
+                if k.starts_with(prefix) {
+                    if st.data.lookup(k) is .Some(v) {
+                        out.push(KvPair { key: move k, val: move v })
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    fn snapshot_seq() -> u64 fails { BbbError } {
+        std.sync.Shared.with_mutex(state, |mut st: MemStoreState| -> u64 {
+            st.seq
+        })
+    }
+
+    fn flush() fails { BbbError } {
+        ()
+    }
+}
+
+priv fn release_kv_db(move s: std.sync.Shared<std.sync.Mutex<kv.KvDb>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move s, |move db: kv.KvDb| -> () {
+        kv.KvDb.close_quiet(move db)
+    })
+}
+
+priv fn kv_err_to_bbb(e: kv.Error) -> BbbError {
+    BbbError.Storage("kv error: ${std.text.show(e)}")
+}
+
+priv fn release_snap(mut d: kv.KvDb, move snap: kv.Snapshot) {
+    loop (cur: kv.Snapshot = move snap) {
+        match d.release_snapshot(move cur) {
+            .Ok(()) => break,
+            .Err(back) => continue(move back),
+        }
+    }
+}
+
+priv fn open_kv_state(dir: str) -> std.sync.Shared<std.sync.Mutex<kv.KvDb>> needs { std.sys.Fs } fails { BbbError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail BbbError.Storage("failed to create data dir: $dir")
+    }
+    let db: kv.KvDb = try { kv.KvDb.open(dir)? } catch {
+        e => fail kv_err_to_bbb(e)
+    }
+    std.sync.Shared.new_mutex<kv.KvDb>(move db)
+}
+
+/// Persistent storage layer backed by `pkg/kv` (WAL + MVCC snapshots).
+pub layer Storage.Kv(dir: str): Storage needs { std.sys.Fs } fails { BbbError } {
+    let state: std.sync.Shared<std.sync.Mutex<kv.KvDb>> = open_kv_state(dir)?
+    defer release_kv_db(move state)
+
+    fn get_raw(key: str) -> Option<str> fails { BbbError } {
+        let r = std.sync.Shared.with_mutex(state, |mut d: kv.KvDb| -> Result<Option<str>, BbbError> {
+            let snap = d.snapshot()
+            let res = try { d.get_at(key, snap)? } catch {
+                e => {
+                    release_snap(mut d, move snap)
+                    return .Err(kv_err_to_bbb(e))
+                }
+            }
+            release_snap(mut d, move snap)
+            match res {
+                .None => .Ok(.None),
+                .Some(bytes) => {
+                    let s = try { std.text.from_utf8(bytes)? } catch {
+                        std.Malformed { .. } => return .Err(BbbError.Codec("invalid utf-8 in kv value"))
+                    }
+                    .Ok(.Some(move s))
+                }
+            }
+        })
+        match r {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn put_raw(key: str, val: str) fails { BbbError } {
+        let r = std.sync.Shared.with_mutex(state, |mut d: kv.KvDb| -> Result<(), BbbError> {
+            try { d.put(key, val)? } catch {
+                e => return .Err(kv_err_to_bbb(e))
+            }
+            .Ok(())
+        })
+        match r {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn delete_raw(key: str) fails { BbbError } {
+        let r = std.sync.Shared.with_mutex(state, |mut d: kv.KvDb| -> Result<(), BbbError> {
+            try { d.delete(key)? } catch {
+                e => return .Err(kv_err_to_bbb(e))
+            }
+            .Ok(())
+        })
+        match r {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn scan_prefix_raw(prefix: str) -> Vec<KvPair> fails { BbbError } {
+        let r = std.sync.Shared.with_mutex(state, |mut d: kv.KvDb| -> Result<Vec<KvPair>, BbbError> {
+            let snap = d.snapshot()
+            let from_bytes: Vec<u8> = std.bytes.of_str(prefix)
+            let to_opt: Option<Vec<u8>> = next_prefix_bytes(from_bytes)
+            let entries = match to_opt {
+                .Some(to_b) => try { d.scan_at(.Some(from_bytes), .Some(to_b), snap)? } catch {
+                    e => {
+                        release_snap(mut d, move snap)
+                        return .Err(kv_err_to_bbb(e))
+                    }
+                },
+                .None => try { d.scan_at(.Some(from_bytes), .None, snap)? } catch {
+                    e => {
+                        release_snap(mut d, move snap)
+                        return .Err(kv_err_to_bbb(e))
+                    }
+                },
+            }
+            release_snap(mut d, move snap)
+            let out: Vec<KvPair> = Vec.with_capacity<KvPair>(entries.len())
+            for i in 0..entries.len() {
+                let entry = entries[i].clone()
+                let k = try { std.text.from_utf8(entry.key)? } catch {
+                    std.Malformed { .. } => return .Err(BbbError.Codec("invalid utf-8 in kv key"))
+                }
+                let v = try { std.text.from_utf8(entry.value)? } catch {
+                    std.Malformed { .. } => return .Err(BbbError.Codec("invalid utf-8 in kv value"))
+                }
+                out.push(KvPair { key: move k, val: move v })
+            }
+            .Ok(move out)
+        })
+        match r {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn snapshot_seq() -> u64 fails { BbbError } {
+        std.sync.Shared.with_mutex(state, |mut d: kv.KvDb| -> u64 {
+            let snap = d.snapshot()
+            let seq = snap.seq()
+            release_snap(mut d, move snap)
+            seq
+        })
+    }
+
+    fn flush() fails { BbbError } {
+        let r = std.sync.Shared.with_mutex(state, |mut d: kv.KvDb| -> Result<(), BbbError> {
+            try { d.flush()? } catch {
+                e => return .Err(kv_err_to_bbb(e))
+            }
+            .Ok(())
+        })
+        match r {
+            .Ok(()) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn next_prefix_bytes(prefix: [u8]) -> Option<Vec<u8>> {
+    if prefix.len == 0 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(prefix.len)
+    for i in 0..prefix.len {
+        out.push(prefix[i])
+    }
+    let idx: u64 = out.len()
+    while idx > 0 {
+        idx -= 1
+        if out[idx] < 255u8 {
+            out[idx] = out[idx] + 1u8
+            let trimmed: Vec<u8> = out.slice(0, idx + 1)
+            return .Some(move trimmed)
+        }
+    }
+    .None
+}

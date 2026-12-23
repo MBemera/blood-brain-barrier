@@ -1,0 +1,51 @@
+namespace bbb
+
+/// Runs the MCP server over stdio using newline-delimited JSON-RPC 2.0.
+/// Keeps stdout strictly clean (only JSON-RPC responses); logs go to stderr.
+pub fn run_mcp_stdio(mut eng: MemoryEngine)
+    needs { Storage, DecayPolicy, WritePolicy, Ranker, Embedder, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.with_capacity(4096)
+
+    while true {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            // Process any remaining trailing line without newline
+            if !pending.is_empty() {
+                let line = (pending.to_str() ?? "").trim()
+                if !line.is_empty() {
+                    if handle_jsonrpc_payload(mut eng, line) is .Some(reply) {
+                        std.sys.Stdio.write_out("${reply}\n")?
+                    }
+                }
+            }
+            break
+        }
+        pending.push_bytes(buf)
+        // Extract complete newline-delimited messages
+        let raw = pending.view_of()
+        let start: u64 = 0
+        for i in 0..raw.len {
+            if raw[i] == 10u8 { // '\n'
+                let line_slice = raw[start..i]
+                let line_s = (std.text.from_utf8_slice(line_slice) ?? "").trim()
+                if !line_s.is_empty() {
+                    if handle_jsonrpc_payload(mut eng, line_s) is .Some(reply) {
+                        std.sys.Stdio.write_out("${reply}\n")?
+                    }
+                }
+                start = i + 1
+            }
+        }
+        if start > 0 {
+            let rem = std.bytes.Bytes.new()
+            if start < raw.len {
+                rem.push_bytes(raw[start..raw.len])
+            }
+            pending = move rem
+        }
+    }
+}
