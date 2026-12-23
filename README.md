@@ -2,27 +2,20 @@
 
 Blood Brain Barrier (`bbb`) is a local-first memory store for AI agents, written in [Blood](https://github.com/anomalyco/blood) 0.0.19. It builds to a single ~1.67 MB native binary that runs as an MCP server or CLI, plus a C shared library (`libbbb.so`).
 
-## Stats
+BBB stores the memories you supply on local disk. It can search them without an embedding model and answer `as_of` queries about which facts were valid at a given time. The binary runs without Python or Node. Blood 0.0.19 is pre-alpha.
 
-Benchmarked against SQLite FTS5, the official `@modelcontextprotocol/server-memory` 2.2.4, Mem0 OSS 2.2.1 and LangMem 0.0.30, on one Linux machine. Full method and caveats: [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
+> [!WARNING]
+> **MCP graph compatibility is partial.** BBB can treat two relationships with the same subject and predicate as conflicting facts. For example, `create_relations` acknowledged both “Alice knows Bob” and “Alice knows Carol”, but `read_graph` returned only the latter. Avoid using the [compatibility shim](app/mcp_shim.blood) as a replacement for `@modelcontextprotocol/server-memory` when multiple relationships must stay active.
 
-**System metrics** (1,000 turns ingested, 200 recalls, no vectors):
+## Benchmark results
 
-| | BBB | SQLite FTS5 | Official MCP | Mem0 | LangMem |
-|---|---:|---:|---:|---:|---:|
-| Install footprint | 1.67 MB | 32.44 MB | 19.24 MB | 98.43 MB | 15.64 MB |
-| Cold start | 4.98 ms | 1.85 ms | 152.26 ms | 1206.94 ms | 2.05 ms |
-| Peak RAM, process tree | 32.0 MB | 32.0 MB | 274.0 MB | 184.5 MB | 68.2 MB |
-| Ingest p50 / p95 | 0.47 / 0.85 ms | 0.39 / 0.62 ms | 2.37 / 4.04 ms | 1.45 / 1.95 ms | 0.05 / 0.09 ms |
-| Recall p50 / p95 | 5.85 / 8.16 ms | 0.56 / 0.89 ms | 16.67 / 21.01 ms | 17.19 / 17.62 ms | 3.84 / 4.10 ms |
-| Writes kept after crash | 200/200 | 200/200 | 200/200 | 200/200 | 0/200 |
-| Temporal `as_of` queries | 310/310 | no | no | no | no |
+On LoCoMo, BBB retrieved **65.8% of the labelled evidence in the top 10 results without vectors** and **74.4% with vectors**, averaged over 1,982 scored questions. Both were the highest Recall@10 among the configurations tested. Mem0 had the highest vector MRR, and SQLite was faster for local searches without vectors.
 
-BBB's own server process peaked at 7.8 MB RAM; the 32.0 MB figure includes the Python harness that drove it.
+The tables below show the original Linux runs from [bench/results](bench/results/). See the [benchmark report](BENCHMARK_REPORT.md) for the methodology and the [reproduction checks](#reproduction-checks) for a separate build and reruns.
 
 **Retrieval** (Recall@10 / MRR):
 
-| | BBB | SQLite FTS5 | Official MCP | Mem0 | LangMem |
+| | BBB | SQLite FTS5 | MCP + BM25 | Mem0 | LangMem |
 |---|---:|---:|---:|---:|---:|
 | LoCoMo, no vectors | **0.658 / 0.466** | 0.586 / 0.426 | 0.588 / 0.428 | 0.501 / 0.373 | 0.313 / 0.202 |
 | LoCoMo, with vectors | **0.744 / 0.523** | 0.659 / 0.484 | n/a | 0.712 / 0.529 | 0.690 / 0.489 |
@@ -31,38 +24,56 @@ BBB's own server process peaked at 7.8 MB RAM; the 32.0 MB figure includes the P
 
 **Answer quality** (60 questions answered by an LLM from retrieved memories, then graded by an LLM judge):
 
-| | BBB | SQLite FTS5 | Official MCP | Mem0 | LangMem |
+| | BBB | SQLite FTS5 | MCP + BM25 | Mem0 | LangMem |
 |---|---:|---:|---:|---:|---:|
-| No vectors | **33/60** | 30/60 | 32/60 | 31/60 | 19/60 |
+| No vectors | 33/60 | 30/60 | 32/60 | 31/60 | 19/60 |
 | With vectors | 33/60 | 35/60 | n/a | 35/60 | 35/60 |
 
-Caveats:
+The same model answered and graded the 60 questions. Each question changes accuracy by 1.7 percentage points. BBB scored 33/60 on both tracks, so the retrieval gain did not translate into a higher answer score. This sample is too small to establish a clear winner.
 
-- The 60-question test is small: one question is 1.7 points. With vectors, BBB (33/60) vs SQLite, Mem0 and LangMem (35/60) is effectively a tie. Adding vectors improved BBB's retrieval but did not raise its answer score.
-- The official MCP server's own `search_nodes` returned 0 results for every benchmark question, so its scores come from a BM25 fallback added by the benchmark harness.
-- Mem0 ran with `infer=False` (raw turns stored, no LLM fact extraction) and without its spaCy lemmatisation.
-- Install footprint is measured differently for each system (BBB is just the binary; the others include Python or Node and their packages), so it is not like-for-like.
-- LongMemEval used a 30-question slice. SQLite had faster recall than BBB (0.56 ms vs 5.85 ms).
+### What the comparisons cover
 
-## How it's better
+- LoCoMo scores individual turns. LongMemEval-S scores distinct sessions on a 30-question subset of 500. A retrieved session can contain many turns.
+- The official MCP memory server 2.2.4 returned no matching observations for the full questions. The harness ranked observations with BM25 as a fallback.
+- Mem0 OSS 2.2.1 stored raw turns with `infer=False` and ran without spaCy lemmatisation. LangMem 0.0.30 used LangGraph’s in-memory store. Both used local hashing in the “no vectors” track.
 
-- Small single binary: 1.67 MB, no Python or Node runtime needed.
-- Fast start: 4.98 ms cold start.
-- Low memory: 7.8 MB peak for the BBB server, compared with 274 MB for the official MCP server and 184.5 MB for Mem0's process tree.
-- Durable: 200/200 writes survived a crash. LangMem's in-memory store kept 0/200.
-- Best LoCoMo retrieval of the systems tested, both without vectors (0.658 Recall@10) and with vectors (0.744).
-- Temporal `as_of` queries: ask what was known at a given time. It passed 310/310 checks. None of the other systems had this.
+### System measurements
 
-## What it isn't
+The original workload ingested 1,000 turns and ran 200 searches without vectors. Startup is the median time to first ping over seven starts. SQLite ran inside Python, while BBB and the official MCP server used separate processes.
 
-- Not a hosted or cloud, multi-user memory service. It runs locally and stores data on disk.
-- Not an LLM fact-extraction pipeline like Mem0 with `infer=True`. It stores what you give it.
-- Not a clear winner on answer quality. With vectors it tied SQLite, Mem0 and LangMem on the 60-question test (33/60 vs 35/60).
-- Not built on a stable language. Blood 0.0.19 is pre-alpha, so expect breaking changes.
+| | BBB | SQLite FTS5 | MCP + BM25 | Mem0 | LangMem |
+|---|---:|---:|---:|---:|---:|
+| Cold start | 4.98 ms | 1.85 ms | 152.26 ms | 1206.94 ms | 2.05 ms |
+| Ingest p50 / p95 | 0.47 / 0.85 ms | 0.39 / 0.62 ms | 2.37 / 4.04 ms | 1.45 / 1.95 ms | 0.05 / 0.09 ms |
+| Recall p50 / p95 | 5.85 / 8.16 ms | 0.56 / 0.89 ms | 16.67 / 21.01 ms | 17.19 / 17.62 ms | 3.84 / 4.10 ms |
+
+BBB’s stripped executable was 1.67 MB. Its server process peaked at 7.8 MiB RSS. The report’s “process tree” figures use [`ru_maxrss`](bench/run_system.py#L67-L78), which does not measure the combined peak of the harness and server. Installation sizes also count different dependencies across systems.
+
+## Reproduction checks
+
+A separate Linux build of [7f0c769](https://github.com/MBemera/blood-brain-barrier/tree/7f0c7699b4c648942e4f66367451fbb30a8b0be9) used Blood 0.0.19 and Clang 19.
+
+| Measurement | Original run | Fresh build |
+|---|---:|---:|
+| Stripped executable | 1,671,160 bytes | 1,672,760 bytes |
+| Median startup | 4.98 ms | 2.17 ms |
+| Server peak RSS | 7.83 MiB | 6.87 MiB |
+| Median ingest / recall | 0.47 / 5.85 ms | 0.88 / 9.56 ms |
+| BBB LoCoMo Recall@10 without vectors | 65.79% | 65.08% and 65.78% |
+| SQLite LoCoMo Recall@10 without vectors | 58.56% | 58.56% |
+| BBB LongMemEval-S Recall@10 without vectors | 96.56% | 97.67% |
+
+**Reproducibility.** The two fresh BBB LoCoMo runs differed on Recall@10 for 121 questions. [Ranking](app/retrieval.blood#L553-L568) uses observation timestamps and record IDs to break ties. The harness does not fix the clock. For LongMemEval-S, the reviewer recovered the 30 question IDs from saved results. The public cleaned dataset yielded 14,859 turns versus 14,883 originally, so the inputs differed.
+
+**Saved results.** Rescoring the saved rankings against public evidence labels matched all 18,108 scored rows across 18 files. Recounting the saved judge verdicts also matched the answer totals. These checks reused the stored vector rankings and LLM verdicts. The review did not generate fresh embeddings or grades.
+
+**Recovery and history.** BBB recovered 200/200 acknowledged writes after a process kill. Three additional runs verified every ID and memory text. Power loss and interrupted writes remain untested. BBB passed all 310 temporal checks, including 30 checks that repeat the same three out-of-order assertions ten times. Only BBB ran this suite.
+
+**Build tests.** CLI, MCP stdio, HTTP, REST and C library smoke checks passed. The test suite passed 14/15 in the review environment, which blocked Unix domain socket creation.
 
 ## How to use
 
-Install Blood 0.0.19, then build:
+Install Clang 16 or newer and Blood 0.0.19, then build:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.19
